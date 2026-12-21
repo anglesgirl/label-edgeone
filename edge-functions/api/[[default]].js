@@ -28,15 +28,19 @@ async function klist(prefix) {
   const s = kv();
   const out = [];
   if (s) {
-    let cursor;
+    let cursor = "";
     do {
-      const r = await s.list({ prefix, limit: 100, cursor });
+      const opts = { prefix, limit: 100 };
+      if (cursor) opts.cursor = cursor;
+      const r = await s.list(opts);
       for (const it of r.keys || []) {
-        const v = await kget(it.key);
+        const key = typeof it === "string" ? it : (it.key || it.name);
+        if (!key) continue;
+        const v = await kget(key);
         if (v) out.push(v);
       }
-      cursor = r.cursor;
-      if (!r.list_complete && !cursor) break;
+      cursor = r.cursor || "";
+      if (r.list_complete) break;
     } while (cursor);
     return out;
   }
