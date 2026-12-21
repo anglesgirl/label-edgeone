@@ -6,12 +6,14 @@
 body{font-family:system-ui,sans-serif;margin:0;background:#111;color:#eee}
 main{max-width:720px;margin:auto;padding:16px}
 input,button,select{font-size:16px;padding:10px;margin:4px 0;width:100%;box-sizing:border-box;border-radius:8px;border:1px solid #444;background:#222;color:#eee}
-button{background:#1a6fd4;border:0;cursor:pointer}button.gray{background:#333}button.red{background:#a33}
+button{background:#1a6fd4;border:0;cursor:pointer}button.gray{background:#333}button.red{background:#a33}button:disabled{opacity:.5}
 .row{display:flex;gap:8px}.row>*{flex:1}
 .card{background:#1b1b1b;border-radius:12px;padding:14px;margin:12px 0}
-video{width:100%;border-radius:12px;background:#000}
+video{width:100%;border-radius:12px;background:#000;aspect-ratio:4/3;object-fit:cover}
 table{width:100%;border-collapse:collapse;font-size:14px}td,th{border-bottom:1px solid #333;padding:6px;text-align:left}
 .hide{display:none}.ok{color:#6f6}.warn{color:#fc6}small{color:#999}
+.big{font-size:22px;font-weight:700}.hit{font-size:14px;line-height:1.7}
+label{font-size:13px;color:#aaa}
 </style></head><body><main>
 <h2>标签扫码录入</h2>
 <div id="auth" class="card">
@@ -21,27 +23,55 @@ table{width:100%;border-collapse:collapse;font-size:14px}td,th{border-bottom:1px
   <button class="gray" onclick="auth('register')">注册</button></div>
   <small>第一个注册的账号自动成为管理员。</small><div id="authMsg" class="warn"></div>
 </div>
+
 <div id="app" class="hide">
   <div class="row"><span id="who"></span><button class="gray" onclick="logout()">退出</button></div>
-  <div class="card">
-    <video id="video" playsinline muted></video>
-    <div class="row"><button id="scanBtn" onclick="toggleScan()">开始扫码</button></div>
-    <div id="scanMsg"><small>多帧识别：同一数据多次相同才判定有效并填入。</small></div>
+
+  <!-- 第一步：扫托盘号 -->
+  <div id="pageTray">
+    <div class="card"><div class="big">① 扫托盘号</div>
+      <video id="videoTray" playsinline muted></video>
+      <div class="row"><button id="scanTrayBtn" onclick="toggleScan('tray')">开始扫托盘</button></div>
+      <div id="trayHits" class="hit"><small>条码+OCR 多帧识别，同一托盘号多次相同才判定有效。</small></div>
+      <label>托盘号（TP+8位 / SSCC，可手输）</label>
+      <input id="f_tray" placeholder="托盘号">
+      <button onclick="goLabel()">确认托盘，进入扫标签 →</button>
+      <div id="trayMsg" class="warn"></div>
+    </div>
   </div>
-  <div class="card">
-    <input id="f_material" placeholder="物料编码（10位自动补01）">
-    <div class="row"><input id="f_model" placeholder="型号"><input id="f_ean69" placeholder="69码"></div>
-    <div class="row"><input id="f_date" type="date"><input id="f_qty" type="number" value="1" min="1" placeholder="数量"></div>
-    <div class="row"><input id="f_tray" placeholder="托盘号/库位"><input id="f_sn" placeholder="序列号"></div>
-    <div class="row"><input id="f_box" placeholder="箱号"><input id="f_note" placeholder="备注"></div>
-    <button onclick="save()">保存录入</button><div id="saveMsg"></div>
+
+  <!-- 第二步：扫标签 -->
+  <div id="pageLabel" class="hide">
+    <div class="card"><div class="big">② 扫标签</div>
+      <div>托盘：<b id="curTray"></b> <button class="gray" style="width:auto" onclick="goTray()">换托盘</button></div>
+      <video id="videoLabel" playsinline muted></video>
+      <div class="row"><button id="scanLabelBtn" onclick="toggleScan('label')">开始扫标签</button></div>
+      <div id="labelHits" class="hit"><small>条码+OCR 多帧识别，物料/日期/序列号多次相同才判定有效；型号、69码可选。</small></div>
+    </div>
+    <div class="card">
+      <label>物料编码（10位自动补01）</label><input id="f_material">
+      <div class="row"><div><label>生产日期</label><input id="f_date" type="date"></div>
+      <div><label>数量</label><input id="f_qty" type="number" value="1" min="1"></div></div>
+      <label>序列号</label><input id="f_sn">
+      <div class="row"><div><label>型号（可选）</label><input id="f_model"></div>
+      <div><label>69码（可选）</label><input id="f_ean69"></div></div>
+      <div class="row"><div><label>箱号（可选）</label><input id="f_box"></div>
+      <div><label>备注</label><input id="f_note"></div></div>
+      <div id="crossMsg" class="warn"></div>
+      <button onclick="save()">保存录入（托盘不变，继续扫下一张）</button>
+      <div id="saveMsg"></div>
+    </div>
   </div>
-  <div class="card"><h3 id="recTitle">我的记录</h3><div id="records"></div></div>
+
+  <div class="card"><h3 id="recTitle">我的记录</h3>
+    <button class="gray" onclick="loadRecords()">刷新记录</button><div id="records"></div></div>
   <div id="adminBox" class="card hide"><h3>账号管理（管理员）</h3><div id="users"></div></div>
 </div></main>
+<canvas id="cap" class="hide"></canvas>
 <script src="https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
 <script>
-let me=null,stream=null,scanning=false,detector=null,zxingReader=null;
+let me=null;
 const $=id=>document.getElementById(id);
 async function api(path,opt={}){const r=await fetch('/api/'+path,{headers:{'content-type':'application/json'},...opt});
   const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||r.status);return d}
@@ -55,66 +85,256 @@ function enter(u){me=u;$('auth').classList.add('hide');$('app').classList.remove
   loadRecords()}
 api('me').then(d=>enter(d.user)).catch(()=>{});
 
-// ---- 多帧确认：同一码在窗口内出现 >=3 次判定有效 ----
-const hits=new Map();
-function confirmCode(code){
-  const now=Date.now();let h=hits.get(code)||[];
-  h=h.filter(t=>now-t<4000);h.push(now);hits.set(code,h);
-  $('scanMsg').innerHTML='识别中：'+code+'（'+h.length+'/3）';
-  if(h.length>=3){hits.delete(code);fillCode(code)}
+// ===== 解析规则：移植原 label-scanner LabelParser / TrayCodeParser =====
+// PARSER-BEGIN
+function fixOcrDigits(s){return String(s).replace(/[Oo]/g,'0').replace(/[Il|]/g,'1')
+  .replace(/[Ss]/g,'5').replace(/g/g,'9').replace(/B/g,'8')}
+function validYmd(y,m,d){if(y<2000||y>2050||m<1||m>12||d<1)return null;
+  const days=[31,(y%4===0&&(y%100!==0||y%400===0))?29:28,31,30,31,30,31,31,30,31,30,31][m-1];
+  if(d>days)return null;const p=n=>String(n).padStart(2,'0');return ''+y+p(m)+p(d)}
+function normalizeDateRaw(raw){
+  const v=fixOcrDigits(String(raw||'').trim());
+  let m=v.match(/^(\d(?:\s*\d){7})$/);
+  if(m){const s=m[1].replace(/\s+/g,'');return validYmd(+s.slice(0,4),+s.slice(4,6),+s.slice(6,8))}
+  m=v.match(/^(\d{4})\s*[-/. _－·．]\s*(\d{1,2})\s*[-/. _－·．]\s*(\d{1,2})$/);
+  if(m)return validYmd(+m[1],+m[2],+m[3]);
+  m=v.match(/^(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日$/);
+  if(m)return validYmd(+m[1],+m[2],+m[3]);
+  m=v.match(/^(\d{4})\s*[-/. _－·．]\s*(\d{1,2})$/);
+  if(m)return validYmd(+m[1],+m[2],1);
+  m=v.match(/^(\d{4})\s*年\s*(\d{1,2})\s*月$/);
+  if(m)return validYmd(+m[1],+m[2],1);
+  return null;
 }
-function normMaterial(m){return /^\d{10}$/.test(m)?m+'01':m}
-function fillCode(c){
-  c=String(c).trim().replace(/\s+/g,'');let msg='已确认：'+c;
-  if(/^69\d{11}$/.test(c))$('f_ean69').value=c;
-  else if(/^\d{16}(-\d+)?$/.test(c))$('f_box').value=c;
-  else if(/^\d{8}$/.test(c)&&validDate(c))$('f_date').value=c.slice(0,4)+'-'+c.slice(4,6)+'-'+c.slice(6,8);
-  else if(/^\d{10,12}$/.test(c))$('f_material').value=normMaterial(c);
-  else if(/^(TP|CA|PA)(?=[A-Za-z0-9]*\d)[A-Za-z0-9]+$/i.test(c))$('f_tray').value=c;
-  else if(c.length>12&&/^\d{12}/.test(c)&&/[A-Za-z]/.test(c)){$('f_material').value=c.slice(0,12);$('f_sn').value=c}
-  else if(/^[A-Za-z0-9][A-Za-z0-9\-.]{3,39}$/.test(c))$('f_sn').value=c;
-  else msg='未识别字段：'+c;
-  $('scanMsg').innerHTML='<span class="ok">'+msg+'</span>';
-  if(navigator.vibrate)navigator.vibrate(80);
+function extractDateInline(line){
+  const fixed=fixOcrDigits(line);
+  const m=fixed.match(/\d{4}\s*[-/. _－·．]\s*\d{1,2}\s*[-/. _－·．]\s*\d{1,2}/)
+        ||fixed.match(/\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日/)
+        ||fixed.match(/\d{4}\s*[-/. _－·．]\s*\d{1,2}(?!\s*[-/. _－·．]\s*\d)/);
+  return m?normalizeDateRaw(m[0]):null;
 }
-function validDate(c){const y=+c.slice(0,4),m=+c.slice(4,6),d=+c.slice(6,8);
-  return y>=2000&&y<=2050&&m>=1&&m<=12&&d>=1&&d<=31}
-async function toggleScan(){scanning?stopScan():startScan()}
-async function startScan(){
+const normMaterial=v=>/^\d{10}$/.test(v)?v+'01':v;
+// 单值分类，同 LabelParser.classify
+function classify(value){
+  const raw=String(value||'').trim();if(!raw)return null;
+  const date=normalizeDateRaw(raw);if(date)return{field:'date',value:date};
+  const v=raw.replace(/(?<=\d)\s+(?=\d)/g,'');
+  if(/^69\d{11}$/.test(v))return{field:'ean69',value:v};
+  if(/^\d{9}01$/.test(v))return{field:'material',value:v,std:true};
+  if(/^\d{12}$/.test(v))return{field:'material',value:v,std:v.endsWith('01')};
+  if(/^\d{10}$/.test(v))return{field:'material',value:normMaterial(v),std:false};
+  const box=v.match(/^(\d{16})(?:-\d+)?$/);if(box)return{field:'box',value:box[1]};
+  if(v.length>=14&&/^(CA|PA)/i.test(v)&&/[A-Za-z]/.test(v))return{field:'box',value:v.toUpperCase()};
+  if(/^[A-Za-z0-9]{6,30}$/.test(v)&&/[A-Za-z]/.test(v))return{field:'sn',value:v};
+  return null;
+}
+// 条码+OCR 一帧 -> 字段候选（采集层全量，上层共识判定）
+function labelCandidates(barcodes,ocrText){
+  const out=[],seen=new Set();
+  const push=(field,value)=>{if(!field||!value)return;const k=field+'|'+value;
+    if(seen.has(k))return;seen.add(k);out.push({field,value})};
+  for(const code of barcodes||[]){
+    const c=String(code).trim();if(!c)continue;
+    if(c.includes('||')){ // SAP 9段码
+      const p=c.split('||').map(s=>s.trim());
+      if(p[1])push('sn',p[1]);if(p[2])push('material',normMaterial(p[2]));
+      const d=normalizeDateRaw(p[4]||'');if(d)push('date',d);
+      if(/^69\d{11}$/.test(p[5]||''))push('ean69',p[5]);
+      continue;
+    }
+    const cls=classify(c);if(cls)push(cls.field,cls.value);
+    // 混合码前12位纯数字 = SAP 物料，整码 = SN
+    if(c.length>12&&/^\d{12}/.test(c)&&/[A-Za-z]/.test(c)){push('material',c.slice(0,12));push('sn',c)}
+  }
+  const lines=String(ocrText||'').split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+  const isTime=l=>/^\d{1,2}:\d{2}$/.test(l),isWeek=l=>/^星期[一二三四五六日天]$/.test(l);
+  const hasWeek=lines.some(isWeek);
+  let pendingPo=false,pendingModel=false;
+  lines.forEach((line,i)=>{
+    if(isTime(line)||isWeek(line))return;
+    if(normalizeDateRaw(line)&&hasWeek&&/^\d{4}\.\d{2}\.\d{2}$/.test(line))return; // 相机水印日期
+    if(/(?:\b[PS][O0]\s*#|采购订单|订单号)/i.test(line)){pendingPo=!/(\d)/.test(line);return}
+    if(pendingPo){pendingPo=false;if(/^\d{10,12}$/.test(line))return}
+    if(pendingModel){pendingModel=false;
+      const m=line.match(/^([A-Za-z0-9][A-Za-z0-9\-]*)$/);if(m){push('model',m[1]);return}}
+    if(line.includes('型号')||/\bMODEL\b/i.test(line)){
+      const m=line.match(/[:：]\s*([A-Za-z0-9][A-Za-z0-9\-]*)/);
+      if(m)push('model',m[1]);else pendingModel=true;return;
+    }
+    if(line.includes('日期')||/\b(date|mfg|mfd|prod)\b/i.test(line)){
+      const d=extractDateInline(line);if(d)push('date',d);return;
+    }
+    if(/S\/N|序列号/i.test(line)||/\bSN\b/i.test(line)){
+      const m=line.replace(/S\/N/i,'SN').match(/[:：]?\s*([A-Za-z0-9]{6,30})/);
+      if(m&&!/^69\d{11}$/.test(m[1]))push('sn',m[1]);return;
+    }
+    const cls=classify(line);
+    if(cls){push(cls.field,cls.value);return}
+    const d=extractDateInline(line);if(d)push('date',d);
+    for(const part of line.split(/\s+/)){const c2=classify(part);if(c2)push(c2.field,c2.value)}
+  });
+  return out;
+}
+// 托盘候选，同 TrayCodeParser：TP+8位 / SSCC 18-22位 / 带标签行
+function trayCandidates(barcodes,ocrText){
+  const out=[],seen=new Set();
+  const push=v=>{v=String(v||'').trim().toUpperCase();if(!v||seen.has(v))return;seen.add(v);out.push(v)};
+  for(const code of barcodes||[]){
+    const c=String(code).trim();
+    if(/^TP\d{8}$/i.test(c)||/^\d{18,22}$/.test(c))push(c);
+  }
+  for(const line of String(ocrText||'').split(/\r?\n/)){
+    const compact=line.replace(/\s+/g,'');
+    if(/^TP\d{8}$/i.test(compact)||/^\d{18,22}$/.test(compact))push(compact);
+    const m=line.match(/(?:栈板|托盘|卡板|SSCC|pallet).{0,32}?([A-Za-z0-9]{10,24})/i);
+    if(m)push(m[1]);
+    const tp=compact.match(/TP\d{8}/i);if(tp)push(tp[0]);
+  }
+  // 条码里只有一个候选时也认（原 preferred 规则）
+  if(!out.length&&(barcodes||[]).length===1)push(barcodes[0]);
+  return out;
+}
+// PARSER-END
+
+// ===== 多帧共识：同一字段同一值多次重复出现才判定正确 =====
+const THRESHOLD=3,WINDOW=8000;
+const FIELD_NAMES={tray:'托盘号',material:'物料编码',date:'生产日期',sn:'序列号',model:'型号',ean69:'69码',box:'箱号'};
+class Consensus{
+  constructor(onConfirm,onProgress){this.hits=new Map();this.done=new Set();
+    this.onConfirm=onConfirm;this.onProgress=onProgress}
+  reset(){this.hits.clear();this.done.clear();this.onProgress([])}
+  feed(cands){
+    const now=Date.now();let changed=false;
+    for(const c of cands){
+      const k=c.field+'|'+c.value;if(this.done.has(k))continue;
+      let h=(this.hits.get(k)||[]).filter(t=>now-t<WINDOW);h.push(now);this.hits.set(k,h);changed=true;
+      if(h.length>=THRESHOLD){this.done.add(k);this.hits.delete(k);this.onConfirm(c)}
+    }
+    if(changed)this.onProgress([...this.hits.entries()].map(([k,h])=>{
+      const i=k.indexOf('|');return{field:k.slice(0,i),value:k.slice(i+1),n:h.length}}));
+  }
+}
+function showHits(el,list){
+  el.innerHTML=list.length?list.map(h=>(FIELD_NAMES[h.field]||h.field)+' '+esc(h.value)+
+    '（'+h.n+'/'+THRESHOLD+'）').join('<br>'):'<small>识别中…对准标签保持稳定</small>';
+}
+
+// ===== 扫描组件：条码 + OCR 双通道 =====
+let stream=null,scanning=null,detector=null,zxingReader=null,ocrWorker=null,ocrBusy=false;
+const consensus={
+  tray:new Consensus(c=>{ $('f_tray').value=c.value;beep();
+      $('trayHits').innerHTML='<span class="ok">托盘号已确认：'+esc(c.value)+'</span>';stopScan();goLabel(); },
+    l=>showHits($('trayHits'),l)),
+  label:new Consensus(c=>confirmLabelField(c),l=>showHits($('labelHits'),l)),
+};
+function beep(){if(navigator.vibrate)navigator.vibrate(80)}
+async function toggleScan(page){scanning===page?stopScan():startScan(page)}
+async function startScan(page){
+  stopScan();
+  const video=$(page==='tray'?'videoTray':'videoLabel');
   try{
-    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1920},height:{ideal:1080}},audio:false});
-    $('video').srcObject=stream;await $('video').play();
-    scanning=true;$('scanBtn').textContent='停止扫码';
-    if(window.BarcodeDetector){
-      detector=new BarcodeDetector({formats:['code_128','code_39','ean_13','ean_8','upc_a','itf','qr_code','data_matrix']});
-      const loop=async()=>{if(!scanning)return;
-        try{for(const b of await detector.detect($('video')))confirmCode(b.rawValue)}catch(e){}
-        setTimeout(loop,120)};
-      loop();
-    }else if(window.ZXing){
-      zxingReader=new ZXing.BrowserMultiFormatReader();
-      zxingReader.decodeFromVideoElement($('video'),(res)=>{if(res)confirmCode(res.getText())});
-    }else $('scanMsg').textContent='此浏览器不支持扫码，请手动录入';
-  }catch(e){$('scanMsg').textContent='摄像头打开失败：'+e.message}
+    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',
+      width:{ideal:1920},height:{ideal:1080}},audio:false});
+    video.srcObject=stream;await video.play();
+    scanning=page;consensus[page].reset();
+    $(page==='tray'?'scanTrayBtn':'scanLabelBtn').textContent='停止扫描';
+    barcodeLoop(page,video);ocrLoop(page,video);
+  }catch(e){$(page==='tray'?'trayHits':'labelHits').textContent='摄像头打开失败：'+e.message}
 }
-function stopScan(){scanning=false;$('scanBtn').textContent='开始扫码';
-  if(zxingReader)zxingReader.reset();
-  if(stream)stream.getTracks().forEach(t=>t.stop());stream=null}
+function stopScan(){
+  const page=scanning;scanning=null;
+  if(zxingReader){try{zxingReader.reset()}catch(e){}zxingReader=null}
+  if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;
+  if(page)$(page==='tray'?'scanTrayBtn':'scanLabelBtn').textContent=page==='tray'?'开始扫托盘':'开始扫标签';
+}
+async function barcodeLoop(page,video){
+  if(window.BarcodeDetector){
+    detector=detector||new BarcodeDetector({formats:['code_128','code_39','ean_13','ean_8','upc_a','itf','qr_code','data_matrix']});
+    while(scanning===page){
+      try{const codes=(await detector.detect(video)).map(b=>b.rawValue);
+        if(codes.length)feed(page,codes,'');}catch(e){}
+      await sleep(120);
+    }
+  }else if(window.ZXing){
+    zxingReader=new ZXing.BrowserMultiFormatReader();
+    zxingReader.decodeFromVideoElement(video,res=>{if(res&&scanning===page)feed(page,[res.getText()],'')});
+  }
+}
+async function ocrLoop(page,video){
+  if(!window.Tesseract)return;
+  try{
+    ocrWorker=ocrWorker||await Tesseract.createWorker('chi_sim+eng');
+    while(scanning===page){
+      if(!ocrBusy&&video.videoWidth){
+        ocrBusy=true;
+        const cap=$('cap');cap.width=video.videoWidth;cap.height=video.videoHeight;
+        cap.getContext('2d').drawImage(video,0,0);
+        try{const r=await ocrWorker.recognize(cap);
+          if(scanning===page&&r.data.text)feed(page,[],r.data.text);}catch(e){}
+        ocrBusy=false;
+      }
+      await sleep(300);
+    }
+  }catch(e){console.warn('OCR 不可用',e)}
+}
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+function feed(page,barcodes,ocrText){
+  if(page==='tray')consensus.tray.feed(trayCandidates(barcodes,ocrText).map(v=>({field:'tray',value:v})));
+  else consensus.label.feed(labelCandidates(barcodes,ocrText));
+}
+
+// ===== 页面流转：先托盘，后标签 =====
+function goLabel(){
+  const tray=$('f_tray').value.trim().toUpperCase();
+  if(!tray){$('trayMsg').textContent='先扫或输入托盘号';return}
+  $('f_tray').value=tray;$('curTray').textContent=tray;$('trayMsg').textContent='';
+  stopScan();$('pageTray').classList.add('hide');$('pageLabel').classList.remove('hide');
+  startScan('label');
+}
+function goTray(){stopScan();$('pageLabel').classList.add('hide');$('pageTray').classList.remove('hide')}
+
+// ===== 标签字段确认 + 69 互查（原 vc54-57 规则） =====
+let crossWarn=false;
+function confirmLabelField(c){
+  beep();
+  if(c.field==='date')$('f_date').value=c.value.slice(0,4)+'-'+c.value.slice(4,6)+'-'+c.value.slice(6,8);
+  else if($('f_'+c.field))$('f_'+c.field).value=c.value;
+  $('labelHits').innerHTML='<span class="ok">'+(FIELD_NAMES[c.field]||c.field)+'已确认：'+esc(c.value)+'</span>';
+  if(c.field==='ean69'||c.field==='material')crossCheck();
+}
+async function crossCheck(){
+  const ean=$('f_ean69').value.trim(),mat=normMaterial($('f_material').value.trim());
+  crossWarn=false;$('crossMsg').textContent='';
+  if(!ean&&!mat)return;
+  try{
+    const d=await api('lookup?ean='+encodeURIComponent(ean)+'&material='+encodeURIComponent(mat));
+    if(d.material&&mat&&d.material!==mat){
+      crossWarn=true;
+      $('crossMsg').textContent='⚠️ 69码对应物料 '+d.material+' 与识别物料 '+mat+' 不一致，请核对（不自动覆盖）';
+      return;
+    }
+    if(d.material&&!mat)$('f_material').value=d.material;
+    if(d.ean69&&!ean)$('f_ean69').value=d.ean69;
+    if(d.model&&!$('f_model').value)$('f_model').value=d.model;
+  }catch(e){}
+}
 async function save(){
   const r={material:$('f_material').value,model:$('f_model').value,ean69:$('f_ean69').value,
     date:$('f_date').value,qty:$('f_qty').value,tray:$('f_tray').value,sn:$('f_sn').value,
-    box:$('f_box').value,note:$('f_note').value};
+    box:$('f_box').value,note:$('f_note').value,learn:!crossWarn};
   try{await api('records',{method:'POST',body:JSON.stringify(r)});
-    $('saveMsg').innerHTML='<span class="ok">已保存</span>';
+    $('saveMsg').innerHTML='<span class="ok">已保存到托盘 '+esc(r.tray)+'，继续扫下一张</span>';
     for(const f of['material','model','ean69','sn','box','note'])$('f_'+f).value='';
-    loadRecords()}catch(e){$('saveMsg').innerHTML='<span class="warn">'+e.message+'</span>'}
+    $('f_date').value='';crossWarn=false;$('crossMsg').textContent='';
+    consensus.label.reset();loadRecords();
+  }catch(e){$('saveMsg').innerHTML='<span class="warn">'+esc(e.message)+'</span>'}
 }
 async function loadRecords(){
   const d=await api('records');
-  $('records').innerHTML='<table><tr><th>物料</th><th>型号</th><th>日期</th><th>数量</th><th>托盘</th>'+
+  $('records').innerHTML='<table><tr><th>物料</th><th>型号</th><th>日期</th><th>数量</th><th>托盘</th><th>序列号</th>'+
     (me.role==='admin'?'<th>录入人</th>':'')+'<th></th></tr>'+
     d.records.map(r=>'<tr><td>'+esc(r.material)+'</td><td>'+esc(r.model)+'</td><td>'+esc(r.date)+
-    '</td><td>'+r.qty+'</td><td>'+esc(r.tray)+'</td>'+
+    '</td><td>'+r.qty+'</td><td>'+esc(r.tray)+'</td><td>'+esc(r.sn)+'</td>'+
     (me.role==='admin'?'<td>'+esc(r.owner)+'</td>':'')+
     '<td><button class="red" onclick="delRec('+r.id+')">删</button></td></tr>').join('')+'</table>';
 }

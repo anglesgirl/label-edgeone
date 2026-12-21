@@ -94,6 +94,7 @@ function validRecord(r) {
   r.material = normMaterial(r.material);
   if (!/^(\d{12}|\d{9}01)$/.test(r.material)) return "物料编码须为 10 位（自动补 01）或 12 位";
   if (r.ean69 && !/^69\d{11}$/.test(r.ean69)) return "69 码须为 13 位 69 开头";
+  if (!String(r.tray || "").trim()) return "先扫托盘号";
   if (r.date && !/^\d{4}-\d{2}-\d{2}$/.test(r.date)) return "日期格式不对";
   r.qty = Math.max(1, Math.min(100000, parseInt(r.qty, 10) || 1));
   for (const f of ["model", "tray", "sn", "box", "note"]) r[f] = String(r[f] || "").trim().slice(0, 120);
@@ -166,6 +167,18 @@ async function handle(context) {
   if (!me) return err("未登录", 401);
   if (path === "me") return json({ ok: true, user: pub(me) });
 
+  // 69↔物料↔型号对照表（共享主数据，同 App barcode69_lookup）
+  if (path === "lookup" && method === "GET") {
+    const ean = url.searchParams.get("ean") || "";
+    const mat = normMaterial(url.searchParams.get("material") || "");
+    let hit = null;
+    if (ean) hit = await kget("lookup69_" + ean);
+    if (!hit && mat) {
+      const all = await klist("lookup69_");
+      hit = all.find((x) => x.material === mat) || null;
+    }
+    return json({ ok: true, ean69: hit?.ean69 || "", material: hit?.material || "", model: hit?.model || "" });
+  }
   if (path === "records" && method === "GET") {
     let recs = await klist("rec_");
     if (me.role !== "admin") recs = recs.filter((r) => r.owner === me.username);
@@ -187,6 +200,14 @@ async function handle(context) {
       createdAt: Date.now(), updatedAt: Date.now(),
     };
     await kput("rec_" + rec.id, rec);
+    // learn 对照表：69 与物料都有且无不一致警告时才学，防误识别污染
+    if (body.learn !== false && rec.ean69 && rec.material && rec.ean69 !== rec.material) {
+      const old = await kget("lookup69_" + rec.ean69);
+      await kput("lookup69_" + rec.ean69, {
+        ean69: rec.ean69, material: rec.material,
+        model: rec.model || old?.model || "", updatedAt: Date.now(),
+      });
+    }
     return json({ ok: true, record: rec });
   }
   const recMatch = path.match(/^records\/(\d+)$/);
