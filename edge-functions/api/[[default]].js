@@ -8,7 +8,7 @@
 // 第一个注册的账号自动成为 admin。
 
 const mem = new Map();
-const kv = () => (typeof label_kv !== "undefined" ? label_kv : null);
+const kv = () => globalThis.label_kv || null;
 async function kget(k) {
   const s = kv();
   if (s) { const v = await s.get(k); return v ? JSON.parse(v) : null; }
@@ -44,12 +44,13 @@ async function klist(prefix) {
   return out;
 }
 
+const ukey = (u) => "user_" + [...String(u)].map(c=>/[a-z0-9_]/.test(c)?c:"_x"+c.charCodeAt(0).toString(16)).join("");
 const enc = new TextEncoder();
 const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
 async function sha256(s) { return hex(await crypto.subtle.digest("SHA-256", enc.encode(s))); }
 async function hashPass(password, salt) {
   let h = salt + ":" + password;
-  for (let i = 0; i < 20000; i++) h = await sha256(h);
+  for (let i = 0; i < 2000; i++) h = await sha256(h);
   return h;
 }
 function rand(n) {
@@ -96,12 +97,23 @@ function validRecord(r) {
 }
 
 export async function onRequest(context) {
+  try { return await handle(context); }
+  catch (e) { return json({ ok:false, error:"服务器错误: "+(e && e.message || e) }, 500); }
+}
+async function handle(context) {
   const req = context.request;
   const url = new URL(req.url);
   const path = url.pathname.replace(/^\/api\/?/, "");
   const method = req.method;
   let body = {};
   if (method !== "GET") { try { body = await req.json(); } catch {} }
+  if (path === "health") {
+    const s = kv(); let kvTest = "unbound";
+    if (s) { try { await s.put("meta_health", "1"); kvTest = (await s.get("meta_health")) === "1" ? "ok" : "get-mismatch";
+      const l = await s.list({ prefix: "user_", limit: 5 }); kvTest += " list:" + JSON.stringify(l).slice(0,200);
+    } catch(e) { kvTest = "error: " + (e && e.message || e); } }
+    return json({ ok:true, kvBound: !!s, kvTest, crypto: !!(globalThis.crypto && crypto.subtle) });
+  }
   const sec = await secret();
 
   async function currentUser() {
@@ -109,7 +121,7 @@ export async function onRequest(context) {
     const m = cookie.match(/le_session=([^;]+)/);
     const p = m && (await verify(decodeURIComponent(m[1]), sec));
     if (!p) return null;
-    const u = await kget("user_" + p.u);
+    const u = await kget(ukey(p.u));
     if (!u || u.disabled) return null;
     return u;
   }
@@ -124,7 +136,7 @@ export async function onRequest(context) {
     const password = String(body.password || "");
     if (!/^[a-z0-9_.-]{2,32}$/.test(username)) return err("用户名 2-32 位字母数字");
     if (password.length < 6) return err("密码至少 6 位");
-    if (await kget("user_" + username)) return err("用户名已被注册", 409);
+    if (await kget(ukey(username))) return err("用户名已被注册", 409);
     const users = await klist("user_");
     const salt = rand(16);
     const u = {
@@ -132,12 +144,12 @@ export async function onRequest(context) {
       role: users.length === 0 ? "admin" : "user",
       disabled: false, createdAt: Date.now(),
     };
-    await kput("user_" + username, u);
+    await kput(ukey(username), u);
     return json({ ok: true, user: pub(u) }, 200, await sessionCookie(u));
   }
   if (path === "login" && method === "POST") {
     const username = String(body.username || "").trim().toLowerCase();
-    const u = await kget("user_" + username);
+    const u = await kget(ukey(username));
     if (!u || u.disabled || (await hashPass(String(body.password || ""), u.salt)) !== u.passHash)
       return err("用户名或密码不对", 401);
     return json({ ok: true, user: pub(u) }, 200, await sessionCookie(u));
@@ -195,18 +207,18 @@ export async function onRequest(context) {
     }
     const um = path.match(/^admin\/users\/([a-z0-9_.-]+)$/);
     if (um && method === "PUT") {
-      const u = await kget("user_" + um[1]);
+      const u = await kget(ukey(um[1]));
       if (!u) return err("用户不存在", 404);
       if (body.role === "admin" || body.role === "user") u.role = body.role;
       if (typeof body.disabled === "boolean") u.disabled = body.disabled;
       if (body.password) { u.salt = rand(16); u.passHash = await hashPass(String(body.password), u.salt); }
       if (u.username === me.username) { u.role = "admin"; u.disabled = false; }
-      await kput("user_" + u.username, u);
+      await kput(ukey(u.username), u);
       return json({ ok: true, user: pub(u) });
     }
     if (um && method === "DELETE") {
       if (um[1] === me.username) return err("不能删除自己");
-      await kdel("user_" + um[1]);
+      await kdel(ukey(um[1]));
       return json({ ok: true });
     }
   }
