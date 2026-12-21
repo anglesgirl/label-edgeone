@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>标签扫码录入</title>
+<style>
+body{font-family:system-ui,sans-serif;margin:0;background:#111;color:#eee}
+main{max-width:720px;margin:auto;padding:16px}
+input,button,select{font-size:16px;padding:10px;margin:4px 0;width:100%;box-sizing:border-box;border-radius:8px;border:1px solid #444;background:#222;color:#eee}
+button{background:#1a6fd4;border:0;cursor:pointer}button.gray{background:#333}button.red{background:#a33}
+.row{display:flex;gap:8px}.row>*{flex:1}
+.card{background:#1b1b1b;border-radius:12px;padding:14px;margin:12px 0}
+video{width:100%;border-radius:12px;background:#000}
+table{width:100%;border-collapse:collapse;font-size:14px}td,th{border-bottom:1px solid #333;padding:6px;text-align:left}
+.hide{display:none}.ok{color:#6f6}.warn{color:#fc6}small{color:#999}
+</style></head><body><main>
+<h2>标签扫码录入</h2>
+<div id="auth" class="card">
+  <input id="username" placeholder="用户名" autocomplete="username">
+  <input id="password" type="password" placeholder="密码" autocomplete="current-password">
+  <div class="row"><button onclick="auth('login')">登录</button>
+  <button class="gray" onclick="auth('register')">注册</button></div>
+  <small>第一个注册的账号自动成为管理员。</small><div id="authMsg" class="warn"></div>
+</div>
+<div id="app" class="hide">
+  <div class="row"><span id="who"></span><button class="gray" onclick="logout()">退出</button></div>
+  <div class="card">
+    <video id="video" playsinline muted></video>
+    <div class="row"><button id="scanBtn" onclick="toggleScan()">开始扫码</button></div>
+    <div id="scanMsg"><small>多帧识别：同一数据多次相同才判定有效并填入。</small></div>
+  </div>
+  <div class="card">
+    <input id="f_material" placeholder="物料编码（10位自动补01）">
+    <div class="row"><input id="f_model" placeholder="型号"><input id="f_ean69" placeholder="69码"></div>
+    <div class="row"><input id="f_date" type="date"><input id="f_qty" type="number" value="1" min="1" placeholder="数量"></div>
+    <div class="row"><input id="f_tray" placeholder="托盘号/库位"><input id="f_sn" placeholder="序列号"></div>
+    <div class="row"><input id="f_box" placeholder="箱号"><input id="f_note" placeholder="备注"></div>
+    <button onclick="save()">保存录入</button><div id="saveMsg"></div>
+  </div>
+  <div class="card"><h3 id="recTitle">我的记录</h3><div id="records"></div></div>
+  <div id="adminBox" class="card hide"><h3>账号管理（管理员）</h3><div id="users"></div></div>
+</div></main>
+<script src="https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"></script>
+<script>
+let me=null,stream=null,scanning=false,detector=null,zxingReader=null;
+const $=id=>document.getElementById(id);
+async function api(path,opt={}){const r=await fetch('/api/'+path,{headers:{'content-type':'application/json'},...opt});
+  const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||r.status);return d}
+async function auth(kind){try{const d=await api(kind,{method:'POST',body:JSON.stringify(
+  {username:$('username').value,password:$('password').value})});enter(d.user)}
+  catch(e){$('authMsg').textContent=e.message}}
+async function logout(){await api('logout',{method:'POST'});location.reload()}
+function enter(u){me=u;$('auth').classList.add('hide');$('app').classList.remove('hide');
+  $('who').textContent=u.username+(u.role==='admin'?'（管理员）':'');
+  if(u.role==='admin'){$('adminBox').classList.remove('hide');$('recTitle').textContent='全部记录';loadUsers()}
+  loadRecords()}
+api('me').then(d=>enter(d.user)).catch(()=>{});
+
+// ---- 多帧确认：同一码在窗口内出现 >=3 次判定有效 ----
+const hits=new Map();
+function confirmCode(code){
+  const now=Date.now();let h=hits.get(code)||[];
+  h=h.filter(t=>now-t<4000);h.push(now);hits.set(code,h);
+  $('scanMsg').innerHTML='识别中：'+code+'（'+h.length+'/3）';
+  if(h.length>=3){hits.delete(code);fillCode(code)}
+}
+function normMaterial(m){return /^\d{10}$/.test(m)?m+'01':m}
+function fillCode(c){
+  c=String(c).trim().replace(/\s+/g,'');let msg='已确认：'+c;
+  if(/^69\d{11}$/.test(c))$('f_ean69').value=c;
+  else if(/^\d{16}(-\d+)?$/.test(c))$('f_box').value=c;
+  else if(/^\d{8}$/.test(c)&&validDate(c))$('f_date').value=c.slice(0,4)+'-'+c.slice(4,6)+'-'+c.slice(6,8);
+  else if(/^\d{10,12}$/.test(c))$('f_material').value=normMaterial(c);
+  else if(/^(TP|CA|PA)(?=[A-Za-z0-9]*\d)[A-Za-z0-9]+$/i.test(c))$('f_tray').value=c;
+  else if(c.length>12&&/^\d{12}/.test(c)&&/[A-Za-z]/.test(c)){$('f_material').value=c.slice(0,12);$('f_sn').value=c}
+  else if(/^[A-Za-z0-9][A-Za-z0-9\-.]{3,39}$/.test(c))$('f_sn').value=c;
+  else msg='未识别字段：'+c;
+  $('scanMsg').innerHTML='<span class="ok">'+msg+'</span>';
+  if(navigator.vibrate)navigator.vibrate(80);
+}
+function validDate(c){const y=+c.slice(0,4),m=+c.slice(4,6),d=+c.slice(6,8);
+  return y>=2000&&y<=2050&&m>=1&&m<=12&&d>=1&&d<=31}
+async function toggleScan(){scanning?stopScan():startScan()}
+async function startScan(){
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1920},height:{ideal:1080}},audio:false});
+    $('video').srcObject=stream;await $('video').play();
+    scanning=true;$('scanBtn').textContent='停止扫码';
+    if(window.BarcodeDetector){
+      detector=new BarcodeDetector({formats:['code_128','code_39','ean_13','ean_8','upc_a','itf','qr_code','data_matrix']});
+      const loop=async()=>{if(!scanning)return;
+        try{for(const b of await detector.detect($('video')))confirmCode(b.rawValue)}catch(e){}
+        setTimeout(loop,120)};
+      loop();
+    }else if(window.ZXing){
+      zxingReader=new ZXing.BrowserMultiFormatReader();
+      zxingReader.decodeFromVideoElement($('video'),(res)=>{if(res)confirmCode(res.getText())});
+    }else $('scanMsg').textContent='此浏览器不支持扫码，请手动录入';
+  }catch(e){$('scanMsg').textContent='摄像头打开失败：'+e.message}
+}
+function stopScan(){scanning=false;$('scanBtn').textContent='开始扫码';
+  if(zxingReader)zxingReader.reset();
+  if(stream)stream.getTracks().forEach(t=>t.stop());stream=null}
+async function save(){
+  const r={material:$('f_material').value,model:$('f_model').value,ean69:$('f_ean69').value,
+    date:$('f_date').value,qty:$('f_qty').value,tray:$('f_tray').value,sn:$('f_sn').value,
+    box:$('f_box').value,note:$('f_note').value};
+  try{await api('records',{method:'POST',body:JSON.stringify(r)});
+    $('saveMsg').innerHTML='<span class="ok">已保存</span>';
+    for(const f of['material','model','ean69','sn','box','note'])$('f_'+f).value='';
+    loadRecords()}catch(e){$('saveMsg').innerHTML='<span class="warn">'+e.message+'</span>'}
+}
+async function loadRecords(){
+  const d=await api('records');
+  $('records').innerHTML='<table><tr><th>物料</th><th>型号</th><th>日期</th><th>数量</th><th>托盘</th>'+
+    (me.role==='admin'?'<th>录入人</th>':'')+'<th></th></tr>'+
+    d.records.map(r=>'<tr><td>'+esc(r.material)+'</td><td>'+esc(r.model)+'</td><td>'+esc(r.date)+
+    '</td><td>'+r.qty+'</td><td>'+esc(r.tray)+'</td>'+
+    (me.role==='admin'?'<td>'+esc(r.owner)+'</td>':'')+
+    '<td><button class="red" onclick="delRec('+r.id+')">删</button></td></tr>').join('')+'</table>';
+}
+async function delRec(id){if(confirm('删除这条记录？')){await api('records/'+id,{method:'DELETE'});loadRecords()}}
+async function loadUsers(){
+  const d=await api('admin/users');
+  $('users').innerHTML=d.users.map(u=>'<div class="row"><span>'+esc(u.username)+'（'+u.role+
+    (u.disabled?'，已禁用':'')+'）</span>'+
+    '<button class="gray" onclick="setUser(\''+u.username+'\',{role:\''+(u.role==='admin'?'user':'admin')+'\'})">'+
+    (u.role==='admin'?'降为普通':'升管理员')+'</button>'+
+    '<button class="gray" onclick="setUser(\''+u.username+'\',{disabled:'+(!u.disabled)+'})">'+
+    (u.disabled?'启用':'禁用')+'</button>'+
+    '<button class="red" onclick="delUser(\''+u.username+'\')">删账号</button></div>').join('');
+}
+async function setUser(name,patch){await api('admin/users/'+name,{method:'PUT',body:JSON.stringify(patch)});loadUsers();loadRecords()}
+async function delUser(name){if(confirm('删除账号 '+name+'？其记录保留')){await api('admin/users/'+name,{method:'DELETE'});loadUsers()}}
+function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+</script></body></html>
