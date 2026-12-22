@@ -2,8 +2,7 @@
 // KV 全局变量名 label_kv（控制台绑定）；未绑定时回落内存（仅本地调试）。
 // 数据模型：
 //   user:<username> -> {username, passHash, salt, role, disabled, createdAt}
-//   rec:<id>        -> {id, owner, material, model, ean69, date, qty, tray, sn, box, note, createdAt, updatedAt}
-//   meta:seq        -> 记录自增序号
+//   rec_<owner>_<id> -> {id, owner, material, model, ean69, date, qty, tray, sn, box, note, createdAt, updatedAt}
 // 权限：普通用户只能读写自己的记录；admin 可读写全部 + 管理账号。
 // 第一个注册的账号自动成为 admin。
 
@@ -24,7 +23,7 @@ async function kdel(k) {
   if (s) return s.delete(k);
   mem.delete(k);
 }
-async function klist(prefix) {
+async function klistKeys(prefix, maxKeys = 5000) {
   const s = kv();
   const out = [];
   if (s) {
@@ -35,19 +34,27 @@ async function klist(prefix) {
       const r = await s.list(opts);
       for (const it of r.keys || []) {
         const key = typeof it === "string" ? it : (it.key || it.name);
-        if (!key) continue;
-        const v = await kget(key);
-        if (v) out.push(v);
+        if (key) out.push(key);
       }
       cursor = r.cursor || "";
-      if (r.list_complete) break;
+      if (r.list_complete || out.length >= maxKeys) break;
     } while (cursor);
-    return out;
+    return out.slice(0, maxKeys);
   }
-  for (const [k, v] of mem) if (k.startsWith(prefix)) out.push(JSON.parse(v));
+  for (const k of mem.keys()) if (k.startsWith(prefix)) out.push(k);
+  return out.slice(0, maxKeys);
+}
+async function kgetMany(keys) {
+  const out = [];
+  for (let i = 0; i < keys.length; i += 20) {
+    const vals = await Promise.all(keys.slice(i, i + 20).map((k) => kget(k)));
+    for (const v of vals) if (v) out.push(v);
+  }
   return out;
 }
-
+async function klist(prefix, maxKeys) {
+  return kgetMany(await klistKeys(prefix, maxKeys));
+}
 const ukey = (u) => "user_" + [...String(u)].map(c=>/[a-z0-9_]/.test(c)?c:"_x"+c.charCodeAt(0).toString(16)).join("");
 const enc = new TextEncoder();
 const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -112,13 +119,7 @@ async function handle(context) {
   const method = req.method;
   let body = {};
   if (method !== "GET") { try { body = await req.json(); } catch {} }
-  if (path === "health") {
-    const s = kv(); let kvTest = "unbound";
-    if (s) { try { await s.put("meta_health", "1"); kvTest = (await s.get("meta_health")) === "1" ? "ok" : "get-mismatch";
-      const l = await s.list({ prefix: "user_", limit: 5 }); kvTest += " list:" + JSON.stringify(l).slice(0,200);
-    } catch(e) { kvTest = "error: " + (e && e.message || e); } }
-    return json({ ok:true, kvBound: !!s, kvTest, crypto: !!(globalThis.crypto && crypto.subtle) });
-  }
+  if (path === "health") return json({ ok: true, kvBound: !!kv() });
   const sec = await secret();
 
   async function currentUser() {
@@ -132,7 +133,7 @@ async function handle(context) {
   }
   async function sessionCookie(u) {
     const t = await sign({ u: u.username, exp: Math.floor(Date.now() / 1000) + 2592000 }, sec);
-    return { "set-cookie": `le_session=${encodeURIComponent(t)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000` };
+    return { "set-cookie": `le_session=${encodeURIComponent(t)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=2592000` };
   }
   const pub = (u) => ({ username: u.username, role: u.role, disabled: !!u.disabled, createdAt: u.createdAt });
 
@@ -142,14 +143,19 @@ async function handle(context) {
     if (!/^[a-z0-9_.-]{2,32}$/.test(username)) return err("用户名 2-32 位字母数字");
     if (password.length < 6) return err("密码至少 6 位");
     if (await kget(ukey(username))) return err("用户名已被注册", 409);
-    const users = await klist("user_");
+    let hasAdmin = await kget("meta_has_admin");
+    if (!hasAdmin) {
+      hasAdmin = { v: (await klistKeys("user_", 1)).length > 0 };
+      await kput("meta_has_admin", hasAdmin);
+    }
     const salt = rand(16);
     const u = {
       username, salt, passHash: await hashPass(password, salt),
-      role: users.length === 0 ? "admin" : "user",
+      role: hasAdmin.v ? "user" : "admin",
       disabled: false, createdAt: Date.now(),
     };
     await kput(ukey(username), u);
+    if (u.role === "admin") await kput("meta_has_admin", { v: true });
     return json({ ok: true, user: pub(u) }, 200, await sessionCookie(u));
   }
   if (path === "login" && method === "POST") {
@@ -160,7 +166,7 @@ async function handle(context) {
     return json({ ok: true, user: pub(u) }, 200, await sessionCookie(u));
   }
   if (path === "logout" && method === "POST") {
-    return json({ ok: true }, 200, { "set-cookie": "le_session=; Path=/; HttpOnly; Max-Age=0" });
+    return json({ ok: true }, 200, { "set-cookie": "le_session=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0" });
   }
 
   const me = await currentUser();
@@ -174,32 +180,51 @@ async function handle(context) {
     let hit = null;
     if (ean) hit = await kget("lookup69_" + ean);
     if (!hit && mat) {
-      const all = await klist("lookup69_");
-      hit = all.find((x) => x.material === mat) || null;
+      const rev = await kget("lookupmat_" + mat);
+      if (rev?.ean69) hit = await kget("lookup69_" + rev.ean69);
+      if (!hit) {
+        const all = await klist("lookup69_");
+        hit = all.find((x) => x.material === mat) || null;
+      }
     }
     return json({ ok: true, ean69: hit?.ean69 || "", material: hit?.material || "", model: hit?.model || "" });
   }
+  // 记录 key: rec_<owner编码>_<id>，按人前缀查；id=时间戳36进制+随机，防并发撞号
+  const recPrefix = (owner) => "rec_" + ukey(owner).slice(5) + "_";
+  async function migrateLegacyRecs() {
+    if (await kget("meta_rec_v2")) return;
+    const keys = (await klistKeys("rec_")).filter((k) => /^rec_\d+$/.test(k));
+    for (const rec of await kgetMany(keys)) {
+      rec.id = String(rec.id);
+      await kput(recPrefix(rec.owner) + rec.id, rec);
+      await kdel("rec_" + rec.id);
+    }
+    await kput("meta_rec_v2", { v: true });
+  }
   if (path === "records" && method === "GET") {
-    let recs = await klist("rec_");
-    if (me.role !== "admin") recs = recs.filter((r) => r.owner === me.username);
-    else if (url.searchParams.get("owner")) recs = recs.filter((r) => r.owner === url.searchParams.get("owner"));
-    recs.sort((a, b) => b.id - a.id);
-    return json({ ok: true, records: recs.slice(0, 1000) });
+    await migrateLegacyRecs();
+    const q = (url.searchParams.get("q") || "").trim().toLowerCase();
+    const limit = Math.max(1, Math.min(500, parseInt(url.searchParams.get("limit"), 10) || 200));
+    const owner = me.role === "admin" ? (url.searchParams.get("owner") || "") : me.username;
+    let keys = await klistKeys(owner ? recPrefix(owner) : "rec_");
+    keys.sort((a, b) => b.split("_").pop().localeCompare(a.split("_").pop()));
+    let recs = await kgetMany(keys.slice(0, q ? 1000 : limit));
+    if (q) recs = recs.filter((r) => [r.material, r.model, r.ean69, r.tray, r.sn, r.box, r.note, r.owner, r.date]
+      .some((f) => String(f || "").toLowerCase().includes(q)));
+    recs.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    return json({ ok: true, records: recs.slice(0, limit) });
   }
   if (path === "records" && method === "POST") {
     const r = { ...body };
     const bad = validRecord(r);
     if (bad) return err(bad);
-    const seq = (await kget("meta_seq")) || { v: 0 };
-    seq.v += 1;
-    await kput("meta_seq", seq);
     const rec = {
-      id: seq.v, owner: me.username,
+      id: Date.now().toString(36) + rand(4), owner: me.username,
       material: r.material, model: r.model, ean69: r.ean69 || "", date: r.date || "",
       qty: r.qty, tray: r.tray, sn: r.sn, box: r.box, note: r.note,
       createdAt: Date.now(), updatedAt: Date.now(),
     };
-    await kput("rec_" + rec.id, rec);
+    await kput(recPrefix(me.username) + rec.id, rec);
     // learn 对照表：69 与物料都有且无不一致警告时才学，防误识别污染
     if (body.learn !== false && rec.ean69 && rec.material && rec.ean69 !== rec.material) {
       const old = await kget("lookup69_" + rec.ean69);
@@ -207,20 +232,28 @@ async function handle(context) {
         ean69: rec.ean69, material: rec.material,
         model: rec.model || old?.model || "", updatedAt: Date.now(),
       });
+      await kput("lookupmat_" + rec.material, { ean69: rec.ean69 });
     }
     return json({ ok: true, record: rec });
   }
-  const recMatch = path.match(/^records\/(\d+)$/);
+  const recMatch = path.match(/^records\/([\w-]+)$/);
   if (recMatch && (method === "PUT" || method === "DELETE")) {
-    const rec = await kget("rec_" + recMatch[1]);
+    await migrateLegacyRecs();
+    const id = recMatch[1];
+    let key = recPrefix(me.username) + id;
+    let rec = await kget(key);
+    if (!rec && me.role === "admin") {
+      key = (await klistKeys("rec_")).find((k) => k.endsWith("_" + id)) || key;
+      rec = await kget(key);
+    }
     if (!rec) return err("记录不存在", 404);
     if (me.role !== "admin" && rec.owner !== me.username) return err("只能操作自己的数据", 403);
-    if (method === "DELETE") { await kdel("rec_" + rec.id); return json({ ok: true }); }
+    if (method === "DELETE") { await kdel(key); return json({ ok: true }); }
     const r = { ...rec, ...body, id: rec.id, owner: rec.owner };
     const bad = validRecord(r);
     if (bad) return err(bad);
     r.updatedAt = Date.now();
-    await kput("rec_" + rec.id, r);
+    await kput(key, r);
     return json({ ok: true, record: r });
   }
 

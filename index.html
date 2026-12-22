@@ -64,12 +64,15 @@ label{font-size:13px;color:#aaa}
   </div>
 
   <div class="card"><h3 id="recTitle">我的记录</h3>
-    <button class="gray" onclick="loadRecords()">刷新记录</button><div id="records"></div></div>
+    <div class="row"><input id="recQ" placeholder="搜索物料/型号/69/托盘/序列号/箱号" onkeydown="if(event.key==='Enter')loadRecords()">
+    <button class="gray" style="width:auto" onclick="loadRecords()">搜索</button>
+    <button class="gray" style="width:auto" onclick="$('recQ').value='';loadRecords()">刷新</button></div>
+    <div id="records"></div></div>
   <div id="adminBox" class="card hide"><h3>账号管理（管理员）</h3><div id="users"></div></div>
 </div></main>
 <canvas id="cap" class="hide"></canvas>
-<script src="https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+<script src="/vendor/zxing.min.js"></script>
+<script src="/vendor/tesseract.min.js"></script>
 <script>
 let me=null;
 const $=id=>document.getElementById(id);
@@ -263,7 +266,7 @@ async function barcodeLoop(page,video){
 async function ocrLoop(page,video){
   if(!window.Tesseract)return;
   try{
-    ocrWorker=ocrWorker||await Tesseract.createWorker('chi_sim+eng');
+    ocrWorker=ocrWorker||await Tesseract.createWorker('chi_sim+eng',1,{workerPath:'/vendor/worker.min.js',corePath:'/vendor',langPath:'/vendor/tessdata'});
     while(scanning===page){
       if(!ocrBusy&&video.videoWidth){
         ocrBusy=true;
@@ -330,13 +333,14 @@ async function save(){
   }catch(e){$('saveMsg').innerHTML='<span class="warn">'+esc(e.message)+'</span>'}
 }
 async function loadRecords(){
-  const d=await api('records');
+  const q=$('recQ').value.trim();
+  const d=await api('records'+(q?'?q='+encodeURIComponent(q):''));
   $('records').innerHTML='<table><tr><th>物料</th><th>型号</th><th>日期</th><th>数量</th><th>托盘</th><th>序列号</th>'+
     (me.role==='admin'?'<th>录入人</th>':'')+'<th></th></tr>'+
     d.records.map(r=>'<tr><td>'+esc(r.material)+'</td><td>'+esc(r.model)+'</td><td>'+esc(r.date)+
     '</td><td>'+r.qty+'</td><td>'+esc(r.tray)+'</td><td>'+esc(r.sn)+'</td>'+
     (me.role==='admin'?'<td>'+esc(r.owner)+'</td>':'')+
-    '<td><button class="red" onclick="delRec('+r.id+')">删</button></td></tr>').join('')+'</table>';
+    '<td><button class="red" onclick="delRec(\''+r.id+'\')">删</button></td></tr>').join('')+'</table>';
 }
 async function delRec(id){if(confirm('删除这条记录？')){await api('records/'+id,{method:'DELETE'});loadRecords()}}
 async function loadUsers(){
