@@ -92,7 +92,8 @@ api('me').then(d=>enter(d.user)).catch(()=>{});
 // PARSER-BEGIN
 function fixOcrDigits(s){return String(s).replace(/[Oo]/g,'0').replace(/[Il|]/g,'1')
   .replace(/[Ss]/g,'5').replace(/g/g,'9').replace(/B/g,'8')}
-function validYmd(y,m,d){if(y<2000||y>2050||m<1||m>12||d<1)return null;
+function validYmd(yIn,m,d){const y=(yIn>=2820&&yIn<=2829)?yIn-800:yIn; // 282x=OCR把0读成8，纠回202x（vc60）
+  if(y<2020||y>2029||m<1||m>12||d<1)return null; // 年份只认202x，其余留空不填错
   const days=[31,(y%4===0&&(y%100!==0||y%400===0))?29:28,31,30,31,30,31,31,30,31,30,31][m-1];
   if(d>days)return null;const p=n=>String(n).padStart(2,'0');return ''+y+p(m)+p(d)}
 function normalizeDateRaw(raw){
@@ -111,10 +112,15 @@ function normalizeDateRaw(raw){
 }
 function extractDateInline(line){
   const fixed=fixOcrDigits(line);
-  const m=fixed.match(/\d{4}\s*[-/. _－·．]\s*\d{1,2}\s*[-/. _－·．]\s*\d{1,2}/)
-        ||fixed.match(/\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日/)
-        ||fixed.match(/\d{4}\s*[-/. _－·．]\s*\d{1,2}(?!\s*[-/. _－·．]\s*\d)/);
-  return m?normalizeDateRaw(m[0]):null;
+  // 逐个候选试，先出现的假日期不挡真日期；数字边界防长码内截假年份（vc60）
+  const pats=[/(?<!\d)\d{4}\s*[-/. _－·．]\s*\d{1,2}\s*[-/. _－·．]\s*\d{1,2}(?!\d)/g,
+              /(?<!\d)\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日/g,
+              /(?<!\d)\d{4}\s*[-/. _－·．]\s*\d{1,2}(?!\s*[-/. _－·．]\s*\d)(?!\d)/g,
+              /(?<!\d)\d{4}\s*年\s*\d{1,2}\s*月(?!\s*\d)/g];
+  for(const p of pats)for(const m of fixed.matchAll(p)){
+    const d=normalizeDateRaw(m[0]);if(d)return d;
+  }
+  return null;
 }
 const normMaterial=v=>/^\d{10}$/.test(v)?v+'01':v;
 // 单值分类，同 LabelParser.classify
@@ -146,8 +152,8 @@ function labelCandidates(barcodes,ocrText){
       continue;
     }
     const cls=classify(c);if(cls)push(cls.field,cls.value);
-    // 混合码前12位纯数字 = SAP 物料，整码 = SN
-    if(c.length>12&&/^\d{12}/.test(c)&&/[A-Za-z]/.test(c)){push('material',c.slice(0,12));push('sn',c)}
+    // 混合码前12位纯数字 = SAP 物料，整码 = SN；前缀须末尾01（vc58，尾数不对是流水段不是物料）
+    if(c.length>12&&/^\d{12}/.test(c)&&c.slice(0,12).endsWith('01')&&/[A-Za-z]/.test(c)){push('material',c.slice(0,12));push('sn',c)}
   }
   const lines=String(ocrText||'').split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
   const isTime=l=>/^\d{1,2}:\d{2}$/.test(l),isWeek=l=>/^星期[一二三四五六日天]$/.test(l);
