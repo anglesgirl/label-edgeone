@@ -101,11 +101,26 @@ function validRecord(r) {
   r.material = normMaterial(r.material);
   if (!/^(\d{12}|\d{9}01)$/.test(r.material)) return "物料编码须为 10 位（自动补 01）或 12 位";
   if (r.ean69 && !/^69\d{11}$/.test(r.ean69)) return "69 码须为 13 位 69 开头";
-  if (!String(r.tray || "").trim()) return "先扫托盘号";
+  // 单据入库没有托盘，仓位顶托盘位；扫标签仍必须先扫托盘
+  if (r.source === "doc" && !String(r.tray || "").trim()) r.tray = String(r.location || "").trim();
+  if (!String(r.tray || "").trim()) return r.source === "doc" ? "仓位不能为空" : "先扫托盘号";
   if (r.date && !/^\d{4}-\d{2}-\d{2}$/.test(r.date)) return "日期格式不对";
   r.qty = Math.max(1, Math.min(100000, parseInt(r.qty, 10) || 1));
-  for (const f of ["model", "tray", "sn", "box", "note"]) r[f] = String(r[f] || "").trim().slice(0, 120);
+  for (const f of ["model", "tray", "sn", "box", "note", "source", "docType", "dept",
+    "description", "unit", "factory", "location", "applicant"])
+    r[f] = String(r[f] || "").trim().slice(0, f === "description" || f === "note" ? 300 : 120);
   return null;
+}
+function toRecord(r, owner, i = 0) {
+  return {
+    id: Date.now().toString(36) + i.toString(36) + rand(4), owner,
+    material: r.material, model: r.model || "", ean69: r.ean69 || "", date: r.date || "",
+    qty: r.qty, tray: r.tray, sn: r.sn || "", box: r.box || "", note: r.note || "",
+    source: r.source || "label", docType: r.docType || "", dept: r.dept || "",
+    description: r.description || "", unit: r.unit || "", factory: r.factory || "",
+    location: r.location || "", applicant: r.applicant || "",
+    createdAt: Date.now(), updatedAt: Date.now(),
+  };
 }
 
 export async function onRequest(context) {
@@ -209,21 +224,35 @@ async function handle(context) {
     let keys = await klistKeys(owner ? recPrefix(owner) : "rec_");
     keys.sort((a, b) => b.split("_").pop().localeCompare(a.split("_").pop()));
     let recs = await kgetMany(keys.slice(0, q ? 1000 : limit));
-    if (q) recs = recs.filter((r) => [r.material, r.model, r.ean69, r.tray, r.sn, r.box, r.note, r.owner, r.date]
+    if (q) recs = recs.filter((r) => [r.material, r.model, r.ean69, r.tray, r.sn, r.box, r.note, r.owner, r.date, r.dept, r.description, r.factory, r.location, r.applicant, r.docType]
       .some((f) => String(f || "").toLowerCase().includes(q)));
     recs.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
     return json({ ok: true, records: recs.slice(0, limit) });
+  }
+  // 单据识别入库：预览确认后整单按行存，全部校验通过才写（不写半单）
+  if (path === "records/batch" && method === "POST") {
+    const doc = body.doc || {};
+    const rows = Array.isArray(body.rows) ? body.rows : [];
+    if (!rows.length) return err("没有可入库的行");
+    if (rows.length > 100) return err("一行单据最多 100 行");
+    const prepared = [];
+    for (let i = 0; i < rows.length; i++) {
+      const r = { ...rows[i], source: "doc",
+        docType: doc.docType, dept: doc.dept, applicant: doc.applicant,
+        note: rows[i].note || doc.remark || "" };
+      const bad = validRecord(r);
+      if (bad) return err("第 " + (i + 1) + " 行：" + bad);
+      prepared.push(r);
+    }
+    const recs = prepared.map((r, i) => toRecord(r, me.username, i));
+    for (const rec of recs) await kput(recPrefix(me.username) + rec.id, rec);
+    return json({ ok: true, count: recs.length, records: recs });
   }
   if (path === "records" && method === "POST") {
     const r = { ...body };
     const bad = validRecord(r);
     if (bad) return err(bad);
-    const rec = {
-      id: Date.now().toString(36) + rand(4), owner: me.username,
-      material: r.material, model: r.model, ean69: r.ean69 || "", date: r.date || "",
-      qty: r.qty, tray: r.tray, sn: r.sn, box: r.box, note: r.note,
-      createdAt: Date.now(), updatedAt: Date.now(),
-    };
+    const rec = toRecord(r, me.username);
     await kput(recPrefix(me.username) + rec.id, rec);
     // learn 对照表：69 与物料都有且无不一致警告时才学，防误识别污染
     if (body.learn !== false && rec.ean69 && rec.material && rec.ean69 !== rec.material) {

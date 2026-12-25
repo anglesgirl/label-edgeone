@@ -14,6 +14,11 @@ table{width:100%;border-collapse:collapse;font-size:14px}td,th{border-bottom:1px
 .hide{display:none}.ok{color:#6f6}.warn{color:#fc6}small{color:#999}
 .big{font-size:22px;font-weight:700}.hit{font-size:14px;line-height:1.7}
 label{font-size:13px;color:#aaa}
+textarea{font-size:14px;padding:10px;width:100%;box-sizing:border-box;border-radius:8px;border:1px solid #444;background:#222;color:#eee}
+.docrow{border:1px solid #333;border-radius:10px;padding:10px;margin:8px 0}
+.docrow input{padding:7px;font-size:15px}
+#docImg{width:100%;border-radius:12px;display:none}
+.modebtn.on{background:#1a6fd4}.modebtn:not(.on){background:#333}
 </style></head><body><main>
 <h2>标签扫码录入</h2>
 <div id="auth" class="card">
@@ -26,6 +31,34 @@ label{font-size:13px;color:#aaa}
 
 <div id="app" class="hide">
   <div class="row"><span id="who"></span><button class="gray" onclick="logout()">退出</button></div>
+  <div class="row"><button id="modeLabel" class="modebtn on" onclick="setMode('label')">扫标签入库</button>
+  <button id="modeDoc" class="modebtn" onclick="setMode('doc')">单据识别入库</button></div>
+
+  <!-- 单据识别：拍照/选图 -> OCR -> 预览确认 -> 按行入库 -->
+  <div id="pageDoc" class="hide">
+    <div class="card"><div class="big">单据识别入库</div>
+      <small>拍免费入库申请单这类表格单据，识别后先预览核对，确认才入库。</small>
+      <input id="docFile" type="file" accept="image/*" capture="environment" onchange="docPicked(this)">
+      <img id="docImg" alt="单据照片">
+      <div class="row"><button class="gray" onclick="docRotate(-90)">↺ 左转重认</button>
+      <button class="gray" onclick="docRotate(90)">↻ 右转重认</button></div>
+      <div id="docMsg" class="hit"></div>
+      <details><summary>OCR 原文（可改后重新解析）</summary>
+        <textarea id="docRaw" rows="8"></textarea>
+        <button class="gray" onclick="docReparse()">按原文重新解析</button></details>
+    </div>
+    <div id="docPreview" class="card hide">
+      <h3>预览确认（可改，确认后才入库）</h3>
+      <div class="row"><div><label>单据类型</label><input id="d_docType"></div>
+      <div><label>退仓部门</label><input id="d_dept"></div>
+      <div><label>申请人</label><input id="d_applicant"></div></div>
+      <label>备注（入库原因）</label><input id="d_remark">
+      <div id="docRows"></div>
+      <div class="row"><button class="gray" onclick="docAddRow()">＋ 加一行</button>
+      <button onclick="docSave()">确认入库</button></div>
+      <div id="docSaveMsg"></div>
+    </div>
+  </div>
 
   <!-- 第一步：扫托盘号 -->
   <div id="pageTray">
@@ -64,7 +97,7 @@ label{font-size:13px;color:#aaa}
   </div>
 
   <div class="card"><h3 id="recTitle">我的记录</h3>
-    <div class="row"><input id="recQ" placeholder="搜索物料/型号/69/托盘/序列号/箱号" onkeydown="if(event.key==='Enter')loadRecords()">
+    <div class="row"><input id="recQ" placeholder="搜索物料/描述/部门/仓位/托盘/序列号/申请人" onkeydown="if(event.key==='Enter')loadRecords()">
     <button class="gray" style="width:auto" onclick="loadRecords()">搜索</button>
     <button class="gray" style="width:auto" onclick="$('recQ').value='';loadRecords()">刷新</button></div>
     <div id="records"></div></div>
@@ -341,10 +374,10 @@ async function save(){
 async function loadRecords(){
   const q=$('recQ').value.trim();
   const d=await api('records'+(q?'?q='+encodeURIComponent(q):''));
-  $('records').innerHTML='<table><tr><th>物料</th><th>型号</th><th>日期</th><th>数量</th><th>托盘</th><th>序列号</th>'+
+  $('records').innerHTML='<table><tr><th>物料</th><th>描述/型号</th><th>日期</th><th>数量</th><th>托盘/仓位</th><th>序列号/部门</th>'+
     (me.role==='admin'?'<th>录入人</th>':'')+'<th></th></tr>'+
-    d.records.map(r=>'<tr><td>'+esc(r.material)+'</td><td>'+esc(r.model)+'</td><td>'+esc(r.date)+
-    '</td><td>'+r.qty+'</td><td>'+esc(r.tray)+'</td><td>'+esc(r.sn)+'</td>'+
+    d.records.map(r=>'<tr><td>'+esc(r.material)+'</td><td>'+esc(r.description||r.model)+'</td><td>'+esc(r.date)+
+    '</td><td>'+r.qty+esc(r.unit||'')+'</td><td>'+esc(r.location||r.tray)+'</td><td>'+esc(r.sn||r.dept)+'</td>'+
     (me.role==='admin'?'<td>'+esc(r.owner)+'</td>':'')+
     '<td><button class="red" onclick="delRec(\''+r.id+'\')">删</button></td></tr>').join('')+'</table>';
 }
@@ -361,5 +394,180 @@ async function loadUsers(){
 }
 async function setUser(name,patch){await api('admin/users/'+name,{method:'PUT',body:JSON.stringify(patch)});loadUsers();loadRecords()}
 async function delUser(name){if(confirm('删除账号 '+name+'？其记录保留')){await api('admin/users/'+name,{method:'DELETE'});loadUsers()}}
+
+// ===== 单据解析：免费入库申请单这类表格（退仓部门/物料/描述/数量/单位/工厂/仓位/交货日期）=====
+// DOCPARSER-BEGIN
+function docClean(s){return String(s||'').replace(/[|｜]/g,' ').replace(/\s+/g,' ').trim()}
+function parseDocText(text){
+  const raw=String(text||'').replace(/\r/g,'');
+  const flat=raw.replace(/[ \t]+/g,' ');
+  const doc={docType:'',dept:'',applicant:'',remark:'',rows:[]};
+  let m=flat.match(/([\u4e00-\u9fa5]{0,6}入库申请单)/);if(m)doc.docType=m[1];
+  m=flat.match(/申请人\s*[:：]?\s*([\u4e00-\u9fa5]{2,4})/);if(m)doc.applicant=m[1];
+  m=flat.match(/备注\s*(?:\([^)]*\)|（[^）]*）)?\s*[:：]\s*([\s\S]*?)(?=\n\s*(?:申请人|审核|仓管员|财务)|$)/);
+  if(m)doc.remark=docClean(m[1]).split(/\s*(?:申请人|审核|仓管员|财务|账务)/)[0].replace(/0Q\(?C/g,'OQC');
+  // 退仓部门：合并单元格只出现一次，如 一部OQC / 二部 OQC
+  m=flat.match(/([一二三四五六七八九十\d]+\s*部\s*[A-Za-z0-9]{2,6})/)||flat.match(/退仓部门\s*[:：]?\s*([^\s\n]{2,12})/);
+  if(m)doc.dept=docClean(m[1]).replace(/\s+/g,'').replace(/0(?=QC)/i,'O');
+  // 全局日期（各行交货日期相同、或合并时兜底）：取出现最多的
+  const dateCount={};let globalDate='';
+  for(const dm of flat.matchAll(/(?<!\d)(\d{4})\s*[-/.]\s*(\d{1,2})\s*[-/.]\s*(\d{1,2})(?!\d)/g)){
+    const d=validYmd(+dm[1],+dm[2],+dm[3]);if(d)dateCount[d]=(dateCount[d]||0)+1;
+  }
+  for(const d in dateCount)if(!globalDate||dateCount[d]>dateCount[globalDate])globalDate=d;
+  // 物料编码锚点切行：12位（或10位补01），容忍 OCR 把 0 读成 O、1 读成 l
+  const anchors=[];
+  for(const am of flat.matchAll(/(?<![0-9A-Za-z])([0-9OoIl|]{12}|[0-9OoIl|]{10})(?![0-9A-Za-z])/g)){
+    const code=fixOcrDigits(am[1]);
+    if(!/^\d+$/.test(code))continue;
+    if(code.length===12&&!/^20\d{10}$/.test(code)&&!code.endsWith('01'))continue;
+    if(code.length===10&&!/^20\d{8}$/.test(code))continue;
+    anchors.push({code:normMaterial(code),at:am.index,end:am.index+am[1].length});
+  }
+  const seen=new Set();
+  anchors.forEach((a,i)=>{
+    const segEnd=i+1<anchors.length?anchors[i+1].at:flat.length;
+    let seg=flat.slice(a.end,segEnd);
+    seg=seg.split(/\n\s*(?:备注|申请人|审核|仓管员|财务)/)[0];
+    const row={material:a.code,description:'',qty:'',unit:'',factory:'',location:'',date:''};
+    const dIn=extractDateInline(seg);if(dIn)row.date=dIn;
+    // 数量+单位：374 PCS（单位也可能中文）
+    const qm=seg.match(/(?<![\d.])(\d{1,7})\s*(PCS|PC|个|件|箱|包|套|台|只|条|卷)(?![A-Za-z])/i);
+    let descEnd=seg.length;
+    if(qm){row.qty=+qm[1];row.unit=/^pc/i.test(qm[2])?'PCS':qm[2];descEnd=qm.index;
+      // 单位之后：工厂、仓位两个4位码（6013 3511），也可能粘连成8位
+      const tail=seg.slice(qm.index+qm[0].length);
+      const codes=[];
+      for(const cm of tail.matchAll(/(?<!\d)(\d{8}|\d{4})(?!\d)/g)){
+        if(cm[1].length===8){codes.push(cm[1].slice(0,4),cm[1].slice(4))}
+        else codes.push(cm[1]);
+        if(codes.length>=2)break;
+      }
+      // 日期年份 2026 不是工厂/仓位
+      const fc=codes.filter(c=>!(row.date&&c===row.date.slice(0,4)));
+      if(fc[0])row.factory=fc[0];if(fc[1])row.location=fc[1];
+    }
+    row.description=docClean(seg.slice(0,descEnd))
+      .replace(/^(?:物料描述|描述)\s*[:：]?\s*/,'')
+      .replace(/\d{4}\s*[-/.]\s*\d{1,2}\s*[-/.]\s*\d{1,2}/g,'').trim();
+    if(!row.date)row.date=globalDate;
+    const key=row.material+'|'+row.qty+'|'+row.description;
+    if(seen.has(key))return;seen.add(key);
+    doc.rows.push(row);
+  });
+  // 工厂/仓位合并单元格只识别到一次时，补给缺的行（取众数）
+  for(const f of['factory','location']){
+    const cnt={};doc.rows.forEach(r=>{if(r[f])cnt[r[f]]=(cnt[r[f]]||0)+1});
+    const top=Object.keys(cnt).sort((x,y)=>cnt[y]-cnt[x])[0];
+    if(top)doc.rows.forEach(r=>{if(!r[f])r[f]=top});
+  }
+  return doc;
+}
+function docScore(doc){
+  return doc.rows.length*10+(doc.docType?3:0)+(doc.dept?2:0)+(doc.remark?2:0)
+    +doc.rows.filter(r=>r.qty&&r.description).length*3;
+}
+// DOCPARSER-END
+
+// ===== 单据页：拍照 -> OCR（自动试方向）-> 预览确认 -> 批量入库 =====
+let docBitmap=null,docAngle=0,docBusy=false;
+function setMode(mode){
+  stopScan();
+  $('modeLabel').classList.toggle('on',mode==='label');
+  $('modeDoc').classList.toggle('on',mode==='doc');
+  $('pageDoc').classList.toggle('hide',mode!=='doc');
+  $('pageTray').classList.toggle('hide',mode!=='label'||!$('pageLabel').classList.contains('hide'));
+  if(mode==='label'&&$('pageLabel').classList.contains('hide'))$('pageTray').classList.remove('hide');
+  if(mode==='label'&&!$('pageLabel').classList.contains('hide'))$('pageTray').classList.add('hide');
+}
+async function docPicked(input){
+  const f=input.files&&input.files[0];if(!f)return;
+  stopScan();
+  try{docBitmap=await createImageBitmap(f)}catch(e){
+    docBitmap=await new Promise((res,rej)=>{const img=new Image();
+      img.onload=()=>res(img);img.onerror=rej;img.src=URL.createObjectURL(f)})}
+  $('docImg').src=URL.createObjectURL(f);$('docImg').style.display='block';
+  docAngle=0;docOcr([0,-90,90,180]);
+}
+function docRotate(d){if(!docBitmap||docBusy)return;docAngle=((docAngle+d)%360+360)%360;docOcr([docAngle])}
+function docCanvas(angle){
+  const w=docBitmap.width,h=docBitmap.height,swap=angle===90||angle===-90||angle===270;
+  const scale=Math.min(1,2600/Math.max(w,h));
+  const c=document.createElement('canvas');
+  c.width=Math.round((swap?h:w)*scale);c.height=Math.round((swap?w:h)*scale);
+  const x=c.getContext('2d');
+  x.filter='grayscale(1) contrast(1.15)';
+  x.translate(c.width/2,c.height/2);x.rotate(angle*Math.PI/180);
+  x.drawImage(docBitmap,-w*scale/2,-h*scale/2,w*scale,h*scale);
+  return c;
+}
+async function getOcrWorker(){
+  ocrWorker=ocrWorker||await Tesseract.createWorker('chi_sim+eng',1,
+    {workerPath:'/vendor/worker.min.js',corePath:'/vendor',langPath:'/vendor/tessdata'});
+  return ocrWorker;
+}
+async function docOcr(angles){
+  if(!docBitmap||docBusy)return;docBusy=true;
+  $('docPreview').classList.add('hide');
+  try{
+    const worker=await getOcrWorker();
+    await worker.setParameters({tessedit_pageseg_mode:'3'}); // 表格单据实测 PSM3 全行、PSM6 只剩1行
+    let best=null;
+    for(const angle of angles){
+      $('docMsg').textContent='OCR 识别中…（方向 '+angle+'°）';
+      const r=await worker.recognize(docCanvas(angle));
+      const doc=parseDocText(r.data.text),score=docScore(doc);
+      if(!best||score>best.score)best={doc,score,angle,text:r.data.text};
+      if(score>=25)break; // 已认出多行+表头，不再试其他方向
+    }
+    docAngle=best.angle;$('docRaw').value=best.text;
+    docShow(best.doc);
+    $('docMsg').innerHTML=best.doc.rows.length
+      ?'<span class="ok">识别出 '+best.doc.rows.length+' 行，请核对预览后确认入库</span>'
+      :'<span class="warn">没识别出物料行，试试旋转重认，或展开 OCR 原文改完重新解析</span>';
+  }catch(e){$('docMsg').innerHTML='<span class="warn">OCR 失败：'+esc(e.message)+'</span>'}
+  docBusy=false;
+}
+function docReparse(){docShow(parseDocText($('docRaw').value))}
+function docShow(doc){
+  $('d_docType').value=doc.docType||'免费入库申请单';
+  $('d_dept').value=doc.dept||'';$('d_applicant').value=doc.applicant||'';
+  $('d_remark').value=doc.remark||'';
+  $('docRows').innerHTML='';(doc.rows.length?doc.rows:[{}]).forEach(r=>docAddRow(r));
+  $('docPreview').classList.remove('hide');
+}
+function docAddRow(r={}){
+  const d=document.createElement('div');d.className='docrow';
+  const date=r.date&&r.date.length===8?r.date.slice(0,4)+'-'+r.date.slice(4,6)+'-'+r.date.slice(6,8):(r.date||'');
+  d.innerHTML='<div class="row"><div><label>物料编码</label><input class="r_material" value="'+esc(r.material||'')+'"></div>'+
+    '<div><label>数量</label><input class="r_qty" type="number" min="1" value="'+esc(r.qty||'')+'"></div>'+
+    '<div><label>单位</label><input class="r_unit" value="'+esc(r.unit||'PCS')+'"></div></div>'+
+    '<label>物料描述</label><input class="r_description" value="'+esc(r.description||'')+'">'+
+    '<div class="row"><div><label>工厂</label><input class="r_factory" value="'+esc(r.factory||'')+'"></div>'+
+    '<div><label>仓位</label><input class="r_location" value="'+esc(r.location||'')+'"></div>'+
+    '<div><label>交货日期</label><input class="r_date" type="date" value="'+esc(date)+'"></div>'+
+    '<button class="red" style="width:auto" onclick="this.closest(\'.docrow\').remove()">删行</button></div>';
+  $('docRows').appendChild(d);
+}
+async function docSave(){
+  const rows=[...document.querySelectorAll('.docrow')].map(d=>({
+    material:d.querySelector('.r_material').value.trim(),
+    qty:d.querySelector('.r_qty').value,unit:d.querySelector('.r_unit').value.trim(),
+    description:d.querySelector('.r_description').value.trim(),
+    factory:d.querySelector('.r_factory').value.trim(),
+    location:d.querySelector('.r_location').value.trim(),
+    date:d.querySelector('.r_date').value,
+  })).filter(r=>r.material);
+  if(!rows.length){$('docSaveMsg').innerHTML='<span class="warn">没有物料行</span>';return}
+  if(!confirm('确认把这 '+rows.length+' 行入库？'))return;
+  try{
+    const d=await api('records/batch',{method:'POST',body:JSON.stringify({
+      doc:{docType:$('d_docType').value.trim(),dept:$('d_dept').value.trim(),
+        applicant:$('d_applicant').value.trim(),remark:$('d_remark').value.trim()},rows})});
+    $('docSaveMsg').innerHTML='<span class="ok">已入库 '+d.count+' 行</span>';
+    $('docPreview').classList.add('hide');loadRecords();
+  }catch(e){$('docSaveMsg').innerHTML='<span class="warn">'+esc(e.message)+'</span>'}
+}
+
 function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 </script></body></html>
