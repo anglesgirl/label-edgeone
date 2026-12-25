@@ -402,12 +402,18 @@ function parseDocText(text){
   const raw=String(text||'').replace(/\r/g,'');
   const flat=raw.replace(/[ \t]+/g,' ');
   const doc={docType:'',dept:'',applicant:'',remark:'',rows:[]};
-  let m=flat.match(/([\u4e00-\u9fa5]{0,6}入库申请单)/);if(m)doc.docType=m[1];
-  m=flat.match(/申请人\s*[:：]?\s*([\u4e00-\u9fa5]{2,4})/);if(m)doc.applicant=m[1];
-  m=flat.match(/备注\s*(?:\([^)]*\)|（[^）]*）)?\s*[:：]\s*([\s\S]*?)(?=\n\s*(?:申请人|审核|仓管员|财务)|$)/);
+  // OCR 常把中文逐字空格隔开（申 请 人 ： 陈 仕 茂），先合拢再认表头
+  let cjk=flat;for(let i=0;i<6;i++)cjk=cjk.replace(/([\u4e00-\u9fa5])\s+(?=[\u4e00-\u9fa5])/g,'$1');
+  let m=cjk.match(/([\u4e00-\u9fa5]{0,6}入库申请单)/);if(m)doc.docType=m[1];
+  m=cjk.match(/申请人\s*[:：]\s*([\u4e00-\u9fa5]{2,4}?)(?=审核|仓管员|财务|账务|\s|$)/)
+    ||cjk.match(/申请人\s*[:：]?\s*([\u4e00-\u9fa5]{2,3})(?!审核)/);
+  if(m&&!/^(审核|部门|负责)/.test(m[1]))doc.applicant=m[1];
+  if(!doc.applicant){m=cjk.match(/(?:^|\s)([\u4e00-\u9fa5]{2,4})\s*审核\s*[（(]/);
+    if(m&&!/部门|负责/.test(m[1]))doc.applicant=m[1]}
+  m=cjk.match(/备注\s*(?:\([^)]*\)|（[^）]*）)?\s*[:：]\s*([\s\S]*?)(?=\n\s*(?:申请人|审核|仓管员|财务)|$)/);
   if(m)doc.remark=docClean(m[1]).split(/\s*(?:申请人|审核|仓管员|财务|账务)/)[0].replace(/0Q\(?C/g,'OQC');
   // 退仓部门：合并单元格只出现一次，如 一部OQC / 二部 OQC
-  m=flat.match(/([一二三四五六七八九十\d]+\s*部\s*[A-Za-z0-9]{2,6})/)||flat.match(/退仓部门\s*[:：]?\s*([^\s\n]{2,12})/);
+  m=cjk.match(/([一二三四五六七八九十\d]+\s*部\s*[A-Za-z0-9]{2,6})/)||cjk.match(/退仓部门\s*[:：]?\s*([^\s\n]{2,12})/);
   if(m)doc.dept=docClean(m[1]).replace(/\s+/g,'').replace(/0(?=QC)/i,'O');
   // 全局日期（各行交货日期相同、或合并时兜底）：取出现最多的
   const dateCount={};let globalDate='';
@@ -449,12 +455,23 @@ function parseDocText(text){
     }
     row.description=docClean(seg.slice(0,descEnd))
       .replace(/^(?:物料描述|描述)\s*[:：]?\s*/,'')
+      .replace(/^1(?=-)/,'I').replace(/^DD(?=\s)/,'D-').replace(/^[|｜](?=-)/,'').replace(/^[-–—\s]+/,'')
       .replace(/\d{4}\s*[-/.]\s*\d{1,2}\s*[-/.]\s*\d{1,2}/g,'').trim();
     if(!row.date)row.date=globalDate;
     const key=row.material+'|'+row.qty+'|'+row.description;
     if(seen.has(key))return;seen.add(key);
     doc.rows.push(row);
   });
+  // 数量列被 OCR 成独立块时行内切不到：全文数量+单位序列按行序兜底
+  const qtySeq=[...flat.matchAll(/(?<![\d.])(\d{1,7})\s*(PCS|PC|个|件|箱|包|套|台|只|条|卷)(?![A-Za-z])/gi)]
+    .map(x=>({qty:+x[1],unit:/^pc/i.test(x[2])?'PCS':x[2]}));
+  if(doc.rows.length&&qtySeq.length===doc.rows.length){
+    // 数量个数与行数相等：按序就是每行数量（列块 OCR 时行内切的会错位，以序列为准）
+    doc.rows.forEach((r,i)=>{r.qty=qtySeq[i].qty;r.unit=qtySeq[i].unit});
+  }else if(doc.rows.length&&qtySeq.length>doc.rows.length){
+    const seq=qtySeq.slice(-doc.rows.length);
+    doc.rows.forEach((r,i)=>{if(!r.qty){r.qty=seq[i].qty;r.unit=r.unit||seq[i].unit}});
+  }
   // 工厂/仓位合并单元格只识别到一次时，补给缺的行（取众数）
   for(const f of['factory','location']){
     const cnt={};doc.rows.forEach(r=>{if(r[f])cnt[r[f]]=(cnt[r[f]]||0)+1});
@@ -464,8 +481,25 @@ function parseDocText(text){
   return doc;
 }
 function docScore(doc){
-  return doc.rows.length*10+(doc.docType?3:0)+(doc.dept?2:0)+(doc.remark?2:0)
-    +doc.rows.filter(r=>r.qty&&r.description).length*3;
+  return doc.rows.length*10+(doc.docType?3:0)+(doc.dept?2:0)+(doc.remark?2:0)+(doc.applicant?2:0)
+    +doc.rows.filter(r=>r.qty&&r.description).length*3
+    +doc.rows.filter(r=>r.factory&&r.location&&r.date).length;
+}
+// 多方向/多预处理结果合并：行按物料并集补空，表头取有值的（真机单方向常只认1行）
+function mergeDoc(docs){
+  const out={docType:'',dept:'',applicant:'',remark:'',rows:[]};
+  const byMat=new Map();
+  for(const d of docs){
+    for(const f of['docType','dept','applicant','remark'])
+      if(!out[f]&&d[f])out[f]=d[f];
+    for(const r of d.rows){
+      const cur=byMat.get(r.material);
+      if(!cur){const c={...r};byMat.set(r.material,c);out.rows.push(c)}
+      else for(const f of['description','qty','unit','factory','location','date'])
+        if(!cur[f]&&r[f])cur[f]=r[f];
+    }
+  }
+  return out;
 }
 // DOCPARSER-END
 
@@ -483,22 +517,30 @@ function setMode(mode){
 async function docPicked(input){
   const f=input.files&&input.files[0];if(!f)return;
   stopScan();
-  try{docBitmap=await createImageBitmap(f)}catch(e){
+  try{docBitmap=await createImageBitmap(f,{imageOrientation:'from-image'})}
+  catch(e){try{docBitmap=await createImageBitmap(f)}catch(e2){
     docBitmap=await new Promise((res,rej)=>{const img=new Image();
-      img.onload=()=>res(img);img.onerror=rej;img.src=URL.createObjectURL(f)})}
+      img.onload=()=>res(img);img.onerror=rej;img.src=URL.createObjectURL(f)})}}
   $('docImg').src=URL.createObjectURL(f);$('docImg').style.display='block';
   docAngle=0;docOcr([0,-90,90,180]);
 }
 function docRotate(d){if(!docBitmap||docBusy)return;docAngle=((docAngle+d)%360+360)%360;docOcr([docAngle])}
-function docCanvas(angle){
+function docCanvas(angle,cap=2600,mode='plain'){
   const w=docBitmap.width,h=docBitmap.height,swap=angle===90||angle===-90||angle===270;
-  const scale=Math.min(1,2600/Math.max(w,h));
+  const scale=Math.min(1,cap/Math.max(w,h)),pad=0; // 实测：白边/放大/二值化都会让表格 OCR 崩，只缩小不放大
   const c=document.createElement('canvas');
-  c.width=Math.round((swap?h:w)*scale);c.height=Math.round((swap?w:h)*scale);
+  c.width=Math.round((swap?h:w)*scale)+pad*2;c.height=Math.round((swap?w:h)*scale)+pad*2;
   const x=c.getContext('2d');
-  x.filter='grayscale(1) contrast(1.15)';
+  x.fillStyle='#fff';x.fillRect(0,0,c.width,c.height);
+  if(mode==='gray')x.filter='grayscale(1) contrast(1.15)';
   x.translate(c.width/2,c.height/2);x.rotate(angle*Math.PI/180);
   x.drawImage(docBitmap,-w*scale/2,-h*scale/2,w*scale,h*scale);
+  if(mode==='bin'){ // 二值化变体：阴影/灰底时救行
+    const img=x.getImageData(0,0,c.width,c.height),d=img.data;
+    for(let i=0;i<d.length;i+=4){const v=(d[i]*.3+d[i+1]*.59+d[i+2]*.11)>185?255:0;
+      d[i]=d[i+1]=d[i+2]=v}
+    x.putImageData(img,0,0);
+  }
   return c;
 }
 async function getOcrWorker(){
@@ -512,18 +554,31 @@ async function docOcr(angles){
   try{
     const worker=await getOcrWorker();
     await worker.setParameters({tessedit_pageseg_mode:'3'}); // 表格单据实测 PSM3 全行、PSM6 只剩1行
-    let best=null;
-    for(const angle of angles){
-      $('docMsg').textContent='OCR 识别中…（方向 '+angle+'°）';
-      const r=await worker.recognize(docCanvas(angle));
-      const doc=parseDocText(r.data.text),score=docScore(doc);
-      if(!best||score>best.score)best={doc,score,angle,text:r.data.text};
-      if(score>=25)break; // 已认出多行+表头，不再试其他方向
-    }
-    docAngle=best.angle;$('docRaw').value=best.text;
-    docShow(best.doc);
-    $('docMsg').innerHTML=best.doc.rows.length
-      ?'<span class="ok">识别出 '+best.doc.rows.length+' 行，请核对预览后确认入库</span>'
+    const kw=t=>['物料','数量','入库','申请人','备注','退仓'].filter(k=>t.replace(/\s/g,'').includes(k)).length;
+    const results=[];
+    const run=async(angle,cap,mode,label)=>{
+      $('docMsg').textContent='OCR 识别中…（'+label+'）';
+      const r=await worker.recognize(docCanvas(angle,cap,mode));
+      const doc=parseDocText(r.data.text);
+      const score=docScore(doc)+(r.data.confidence||0)/10+kw(r.data.text)*2;
+      results.push({doc,score,angle,text:r.data.text});
+      return score;
+    };
+    // 四方向全试不早退：真机单方向常只认1行，早退会把残缺结果当最佳
+    for(const angle of angles)await run(angle,2600,'plain','方向 '+angle+'°');
+    results.sort((a,b)=>b.score-a.score);
+    const bestAngle=results[0].angle;
+    // 最佳方向再试预处理变体，结果与四方向合并补行
+    await run(bestAngle,2600,'gray','灰度重认');
+    await run(bestAngle,1600,'plain','缩小重认');
+    results.sort((a,b)=>b.score-a.score);
+    const merged=mergeDoc(results.map(r=>r.doc));
+    docAngle=bestAngle;$('docRaw').value=results[0].text;
+    // 预览图自动转正到最佳方向
+    try{$('docImg').src=docCanvas(bestAngle,1200,'plain').toDataURL('image/jpeg',.85)}catch(e){}
+    docShow(merged);
+    $('docMsg').innerHTML=merged.rows.length
+      ?'<span class="ok">识别出 '+merged.rows.length+' 行，请核对预览后确认入库</span>'
       :'<span class="warn">没识别出物料行，试试旋转重认，或展开 OCR 原文改完重新解析</span>';
   }catch(e){$('docMsg').innerHTML='<span class="warn">OCR 失败：'+esc(e.message)+'</span>'}
   docBusy=false;
