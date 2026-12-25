@@ -255,7 +255,7 @@ async function handle(context) {
     const rec = toRecord(r, me.username);
     await kput(recPrefix(me.username) + rec.id, rec);
     // learn 对照表：69 与物料都有且无不一致警告时才学，防误识别污染
-    if (body.learn !== false && rec.ean69 && rec.material && rec.ean69 !== rec.material) {
+    if (body.learn !== false && rec.ean69 && rec.material && rec.ean69 !== rec.material && !/^69\d{11}$/.test(rec.material)) {
       const old = await kget("lookup69_" + rec.ean69);
       await kput("lookup69_" + rec.ean69, {
         ean69: rec.ean69, material: rec.material,

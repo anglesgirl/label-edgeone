@@ -167,11 +167,24 @@ function classify(value){
   if(/^\d{10}$/.test(v))return{field:'material',value:normMaterial(v),std:false};
   const box=v.match(/^(\d{16})(?:-\d+)?$/);if(box)return{field:'box',value:box[1]};
   if(v.length>=14&&/^(CA|PA)/i.test(v)&&/[A-Za-z]/.test(v))return{field:'box',value:v.toUpperCase()};
+  // vc68 Pantum Code39 前缀：1P零件号/P供应商/4L产地明确忽略，S剥前缀认SN，DM复合抽S段
+  if(/^1P\d{10,12}$/.test(v)||/^P\d{2}[A-Z]{2}\d{3}$/.test(v)||/^4L[A-Z]{2}$/.test(v))return{field:'ignore',value:v};
+  let sm=v.match(/^S(\d[A-Za-z0-9]{5,29})$/);if(sm)return{field:'sn',value:sm[1]};
+  if(v.includes('$')){for(const seg of v.split('$')){sm=seg.trim().match(/^S(\d[A-Za-z0-9]{5,29})$/);
+    if(sm)return{field:'sn',value:sm[1]}}return null}
   if(/^[A-Za-z0-9]{6,30}$/.test(v)&&/[A-Za-z]/.test(v))return{field:'sn',value:v};
   return null;
 }
+function isPrefixedSerial(v){v=String(v||'').trim();
+  return /^S\d[A-Za-z0-9]{5,29}$/.test(v)||(v.includes('$')&&v.split('$').some(x=>/^S\d[A-Za-z0-9]{5,29}$/.test(x.trim())))}
+function hasPrefixLabelContext(barcodes,ocrText){
+  if((barcodes||[]).some(c=>isPrefixedSerial(c)||classify(c)?.field==='ignore'))return true;
+  return /Pantum|Serial Number|MAC/i.test(ocrText||'');
+}
 // 条码+OCR 一帧 -> 字段候选（采集层全量，上层共识判定）
 function labelCandidates(barcodes,ocrText){
+  const prefixContext=hasPrefixLabelContext(barcodes,ocrText);
+  const sapLabeled=new Set();let pendingSap=false;
   const out=[],seen=new Set();
   const push=(field,value)=>{if(!field||!value)return;const k=field+'|'+value;
     if(seen.has(k))return;seen.add(k);out.push({field,value})};
@@ -184,7 +197,9 @@ function labelCandidates(barcodes,ocrText){
       if(/^69\d{11}$/.test(p[5]||''))push('ean69',p[5]);
       continue;
     }
-    const cls=classify(c);if(cls)push(cls.field,cls.value);
+    const cls=classify(c);
+    // vc68：前缀标签上下文下裸混合码（MAC/内部码）不进SN，SN只认S前缀/DM段
+    if(cls&&cls.field!=='ignore'&&!(cls.field==='sn'&&prefixContext&&!isPrefixedSerial(c)))push(cls.field,cls.value);
     // 混合码前12位纯数字 = SAP 物料，整码 = SN；前缀须末尾01（vc58，尾数不对是流水段不是物料）
     if(c.length>12&&/^\d{12}/.test(c)&&c.slice(0,12).endsWith('01')&&/[A-Za-z]/.test(c)){push('material',c.slice(0,12));push('sn',c)}
   }
@@ -194,11 +209,22 @@ function labelCandidates(barcodes,ocrText){
   let pendingPo=false,pendingModel=false;
   lines.forEach((line,i)=>{
     if(isTime(line)||isWeek(line))return;
-    if(normalizeDateRaw(line)&&hasWeek&&/^\d{4}\.\d{2}\.\d{2}$/.test(line))return; // 相机水印日期
-    if(/(?:\b[PS][O0]\s*#|采购订单|订单号)/i.test(line)){pendingPo=!/(\d)/.test(line);return}
-    if(pendingPo){pendingPo=false;if(/^\d{10,12}$/.test(line))return}
+    // 相机水印日期：点号日期+星期行，或日期行紧邻时间/星期行（同 App LabelParser）
+    if(normalizeDateRaw(line)&&((hasWeek&&/^\d{4}\.\d{2}\.\d{2}$/.test(line))||
+      (i>0&&isTime(lines[i-1]))||(i+1<lines.length&&isWeek(lines[i+1]))))return;
+    // vc68：零件号/Supplier/MAC/内部码/产地行整行跳过（零件号与贴纸同为12位末尾01）
+    if(/(?:\b[PS][O0]\s*#|采购订单|订单号|零件号|Part Number|Supplier|MAC|内部使用|Internal Use|Origin|制造于)/i.test(line)){
+      pendingPo=!/(\d)/.test(line);return}
+    if(pendingPo){pendingPo=false;if(/^[A-Za-z0-9:]{6,30}$/.test(line))return}
+    // vc65：SAP.印制行（含与值分行）记sapLabeled，不以裸行身份抢物料；贴纸条码优先
+    if(pendingSap){pendingSap=false;
+      const sv=line.match(/^(\d{10,12})$/);if(sv){sapLabeled.add(normMaterial(sv[1]));return}}
+    const sapM=line.match(/^SAP\.?\s*[:：]?\s*(\d{10,12})?$/i);
+    if(sapM){if(sapM[1])sapLabeled.add(normMaterial(sapM[1]));else pendingSap=true;return}
     if(pendingModel){pendingModel=false;
       const m=line.match(/^([A-Za-z0-9][A-Za-z0-9\-]*)$/);if(m){push('model',m[1]);return}}
+    const pantum=line.match(/\bPantum\s+([A-Za-z0-9][A-Za-z0-9\-]*)/i);
+    if(pantum){push('model',pantum[1]);return}
     if(line.includes('型号')||/\bMODEL\b/i.test(line)){
       const m=line.match(/[:：]\s*([A-Za-z0-9][A-Za-z0-9\-]*)/);
       if(m)push('model',m[1]);else pendingModel=true;return;
@@ -206,15 +232,41 @@ function labelCandidates(barcodes,ocrText){
     if(line.includes('日期')||/\b(date|mfg|mfd|prod)\b/i.test(line)){
       const d=extractDateInline(line);if(d)push('date',d);return;
     }
-    if(/S\/N|序列号/i.test(line)||/\bSN\b/i.test(line)){
-      const m=line.replace(/S\/N/i,'SN').match(/[:：]?\s*([A-Za-z0-9]{6,30})/);
-      if(m&&!/^69\d{11}$/.test(m[1]))push('sn',m[1]);return;
+    if(/S\/N|序列号|Serial/i.test(line)||/\bSN\b/i.test(line)){
+      // vc68：取行内最后长词元，Serial Number (S) xxx 第一个词元是Serial本身
+      const toks=line.split(/[^A-Za-z0-9]+/).filter(t=>t.length>=6&&!/^(Serial|Number)$/i.test(t));
+      const tok=toks[toks.length-1];
+      if(tok&&!/^69\d{11}$/.test(tok))push('sn',tok);return;
     }
+    // 连体 SN+物料：只凭本帧真实条码 SN 作边界切分（同 App adjacent 规则）
+    const compact=line.replace(/\s+/g,'');
+    for(const code of barcodes||[]){const sn=String(code).trim();
+      if(classify(sn)?.field!=='sn')continue;
+      const rest=compact.toUpperCase().startsWith(sn.toUpperCase())?compact.slice(sn.length)
+        :compact.toUpperCase().endsWith(sn.toUpperCase())?compact.slice(0,compact.length-sn.length):null;
+      const mc=rest&&classify(rest);
+      if(mc&&mc.field==='material'){push('sn',classify(sn).value);push('material',mc.value);return}}
     const cls=classify(line);
-    if(cls){push(cls.field,cls.value);return}
+    if(cls){if(cls.field!=='ignore'&&!(cls.field==='sn'&&prefixContext))push(cls.field,cls.value);return}
     const d=extractDateInline(line);if(d)push('date',d);
-    for(const part of line.split(/\s+/)){const c2=classify(part);if(c2)push(c2.field,c2.value)}
+    for(const part of line.split(/\s+/)){const c2=classify(part);
+      if(c2&&c2.field!=='ignore'&&!(c2.field==='sn'&&prefixContext))push(c2.field,c2.value)}
   });
+  // vc65 双码：印制SAP只作标记候选，贴纸/其它物料在场时不投票；只有印制SAP时照常填
+  for(const v of sapLabeled)push('sapMaterial',v);
+  if(sapLabeled.size&&!out.some(c=>c.field==='material'))
+    for(const v of sapLabeled)push('material',v);
+  // vc53：≥2个SN共享12位前缀（末尾01）=SAP佐证，压过PO等先到物料
+  const prefCount={};
+  for(const code of barcodes||[]){const c=String(code).trim();
+    if(c.length>12&&/^\d{12}/.test(c)&&c.slice(0,12).endsWith('01')&&/[A-Za-z]/.test(c))
+      prefCount[c.slice(0,12)]=(prefCount[c.slice(0,12)]||0)+1}
+  const corr=Object.entries(prefCount).find(([,n])=>n>=2)?.[0];
+  if(corr){
+    for(let i=out.length-1;i>=0;i--)
+      if(out[i].field==='material'&&out[i].value!==corr)out.splice(i,1);
+    push('materialCorroborated',corr);push('material',corr);
+  }
   return out;
 }
 // 托盘候选，同 TrayCodeParser：TP+8位 / SSCC 18-22位 / 带标签行
@@ -251,15 +303,27 @@ function longestCommonDigitRun(a,b){
 }
 class Consensus{
   constructor(onConfirm,onProgress,onInvalidate){this.hits=new Map();this.done=new Set();
-    this.knownEans=new Set();
+    this.knownEans=new Set();this.knownSap=new Set();
     this.onConfirm=onConfirm;this.onProgress=onProgress;this.onInvalidate=onInvalidate}
-  reset(){this.hits.clear();this.done.clear();this.knownEans.clear();this.onProgress([])}
+  reset(){this.hits.clear();this.done.clear();this.knownEans.clear();this.knownSap.clear();this.onProgress([])}
+  invalidateMaterial(v){const k='material|'+v;this.hits.delete(k);
+    if(this.done.delete(k)&&this.onInvalidate)this.onInvalidate({field:'material',value:v})}
   isEanFragment(v){for(const e of this.knownEans)if(longestCommonDigitRun(v,e)>=6)return true;return false}
   feed(cands){
     const now=Date.now();let changed=false;
     // 清过期票，标准料守卫只看窗口内候选
     for(const[k,h]of this.hits){const f=h.filter(t=>now-t<WINDOW);
       if(f.length)this.hits.set(k,f);else this.hits.delete(k)}
+    // vc65：登记印制SAP；贴纸/佐证物料后到时，已确认的印制SAP降待确认
+    for(const c of cands)if(c.field==='sapMaterial')this.knownSap.add(c.value);
+    for(const c of cands){
+      if(c.field==='materialCorroborated')
+        for(const k of[...this.done,...this.hits.keys()])
+          if(k.startsWith('material|')&&k.slice(9)!==c.value)this.invalidateMaterial(k.slice(9));
+      if(c.field==='material'&&!this.knownSap.has(c.value))
+        for(const v of this.knownSap)if(v!==c.value)this.invalidateMaterial(v);
+    }
+    cands=cands.filter(c=>c.field!=='sapMaterial'&&c.field!=='materialCorroborated');
     // 先登记本帧 69 码，历史票/已确认的碎片假料剔除（69 后到也能认出）
     for(const c of cands)if(c.field==='ean69')this.knownEans.add(c.value);
     for(const k of[...this.hits.keys()]){
@@ -321,7 +385,7 @@ async function startScan(page){
     video.srcObject=stream;await video.play();
     scanning=page;consensus[page].reset();
     $(page==='tray'?'scanTrayBtn':'scanLabelBtn').textContent='停止扫描';
-    barcodeLoop(page,video);ocrLoop(page,video);
+    barcodeLoop(page,video);ocrLoop(page,video);variantLoop(page,video);
   }catch(e){$(page==='tray'?'trayHits':'labelHits').textContent='摄像头打开失败：'+e.message}
 }
 function stopScan(){
@@ -361,6 +425,39 @@ async function ocrLoop(page,video){
   }catch(e){console.warn('OCR 不可用',e)}
 }
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+// vc65/vc67 解码变体阶段：缩1920/1280 + 柔化（归一1920后缩一半放大回往返两次，
+// 拉回涨墨标签条宽比），与原帧并集进共识；轮转跑不拖主通道
+function variantCanvas(video,kind){
+  const vw=video.videoWidth,vh=video.videoHeight;if(!vw)return null;
+  const mk=(w,h)=>{const c=document.createElement('canvas');c.width=w;c.height=h;return c};
+  const target=kind==='1280'?1280:1920;
+  const w=Math.min(vw,target),h=Math.round(vh*w/vw);
+  let cur=mk(w,h);cur.getContext('2d').drawImage(video,0,0,w,h);
+  if(kind==='soft')for(let i=0;i<2;i++){
+    const half=mk(Math.max(1,w>>1),Math.max(1,h>>1));
+    half.getContext('2d').drawImage(cur,0,0,half.width,half.height);
+    const back=mk(w,h);back.getContext('2d').drawImage(half,0,0,w,h);cur=back;
+  }
+  return cur;
+}
+async function variantLoop(page,video){
+  const kinds=['soft','1920','1280'];let i=0;
+  while(scanning===page){
+    await sleep(900);if(scanning!==page)break;
+    try{
+      const canvas=variantCanvas(video,kinds[i++%kinds.length]);if(!canvas)continue;
+      let codes=[];
+      if(window.BarcodeDetector){
+        detector=detector||new BarcodeDetector({formats:['code_128','code_39','ean_13','ean_8','upc_a','itf','qr_code','data_matrix']});
+        codes=(await detector.detect(canvas)).map(b=>b.rawValue);
+      }else if(window.ZXing){
+        const r=await new ZXing.BrowserMultiFormatReader().decodeFromImageElement(canvas).catch(()=>null);
+        if(r)codes=[r.getText()];
+      }
+      if(codes.length&&scanning===page)feed(page,codes,'');
+    }catch(e){}
+  }
+}
 function feed(page,barcodes,ocrText){
   if(page==='tray')consensus.tray.feed(trayCandidates(barcodes,ocrText).map(v=>({field:'tray',value:v})));
   else consensus.label.feed(labelCandidates(barcodes,ocrText));
