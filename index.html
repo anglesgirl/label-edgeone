@@ -241,13 +241,49 @@ function trayCandidates(barcodes,ocrText){
 // ===== 多帧共识：同一字段同一值多次重复出现才判定正确 =====
 const THRESHOLD=3,WINDOW=8000;
 const FIELD_NAMES={tray:'托盘号',material:'物料编码',date:'生产日期',sn:'序列号',model:'型号',ean69:'69码',box:'箱号'};
+// vc69：物料与已知 69 码共享 ≥6 位连续数字 = 69 尾段碎片拼的假料号
+function longestCommonDigitRun(a,b){
+  let best=0;const dp=new Array(b.length+1).fill(0);
+  for(let i=1;i<=a.length;i++){let prev=0;
+    for(let j=1;j<=b.length;j++){const t=dp[j];
+      dp[j]=a[i-1]===b[j-1]?prev+1:0;prev=t;if(dp[j]>best)best=dp[j]}}
+  return best;
+}
 class Consensus{
-  constructor(onConfirm,onProgress){this.hits=new Map();this.done=new Set();
-    this.onConfirm=onConfirm;this.onProgress=onProgress}
-  reset(){this.hits.clear();this.done.clear();this.onProgress([])}
+  constructor(onConfirm,onProgress,onInvalidate){this.hits=new Map();this.done=new Set();
+    this.knownEans=new Set();
+    this.onConfirm=onConfirm;this.onProgress=onProgress;this.onInvalidate=onInvalidate}
+  reset(){this.hits.clear();this.done.clear();this.knownEans.clear();this.onProgress([])}
+  isEanFragment(v){for(const e of this.knownEans)if(longestCommonDigitRun(v,e)>=6)return true;return false}
   feed(cands){
     const now=Date.now();let changed=false;
+    // 清过期票，标准料守卫只看窗口内候选
+    for(const[k,h]of this.hits){const f=h.filter(t=>now-t<WINDOW);
+      if(f.length)this.hits.set(k,f);else this.hits.delete(k)}
+    // 先登记本帧 69 码，历史票/已确认的碎片假料剔除（69 后到也能认出）
+    for(const c of cands)if(c.field==='ean69')this.knownEans.add(c.value);
+    for(const k of[...this.hits.keys()]){
+      const i=k.indexOf('|');
+      if(k.slice(0,i)==='material'&&this.isEanFragment(k.slice(i+1))){this.hits.delete(k);changed=true}}
+    for(const k of[...this.done]){
+      const i=k.indexOf('|');
+      if(k.slice(0,i)==='material'&&this.isEanFragment(k.slice(i+1))){
+        this.done.delete(k);changed=true;
+        if(this.onInvalidate)this.onInvalidate({field:'material',value:k.slice(i+1)})}}
+    // 标准料（末尾 01）在场时，非 01 的 12 位冒名码不投票、已确认的降待确认
+    const stdPresent=[...this.hits.keys(),...this.done].some(k=>k.startsWith('material|')&&k.endsWith('01'))
+      ||cands.some(c=>c.field==='material'&&c.value.endsWith('01')&&!this.isEanFragment(c.value));
+    if(stdPresent){
+      for(const k of[...this.hits.keys()])
+        if(k.startsWith('material|')&&!k.endsWith('01')){this.hits.delete(k);changed=true}
+      for(const k of[...this.done])
+        if(k.startsWith('material|')&&!k.endsWith('01')){
+          this.done.delete(k);changed=true;
+          if(this.onInvalidate)this.onInvalidate({field:'material',value:k.slice(9)})}
+    }
     for(const c of cands){
+      if(c.field==='material'&&this.isEanFragment(c.value))continue; // 碎片不投票
+      if(c.field==='material'&&stdPresent&&!c.value.endsWith('01'))continue; // 冒名码不定
       const k=c.field+'|'+c.value;if(this.done.has(k))continue;
       let h=(this.hits.get(k)||[]).filter(t=>now-t<WINDOW);h.push(now);this.hits.set(k,h);changed=true;
       if(h.length>=THRESHOLD){this.done.add(k);this.hits.delete(k);this.onConfirm(c)}
@@ -267,7 +303,12 @@ const consensus={
   tray:new Consensus(c=>{ $('f_tray').value=c.value;beep();
       $('trayHits').innerHTML='<span class="ok">托盘号已确认：'+esc(c.value)+'</span>';stopScan();goLabel(); },
     l=>showHits($('trayHits'),l)),
-  label:new Consensus(c=>confirmLabelField(c),l=>showHits($('labelHits'),l)),
+  label:new Consensus(c=>confirmLabelField(c),l=>showHits($('labelHits'),l),
+    c=>{ // vc69：已填物料被认出是 69 碎片/冒名码，清空降待确认不填错
+      if($('f_material').value.trim()===c.value){
+        $('f_material').value='';crossWarn=false;
+        $('crossMsg').textContent='⚠️ 物料 '+c.value+' 是 69 碎片/冒名码，已清空待确认，请对准真料号';
+      }}),
 };
 function beep(){if(navigator.vibrate)navigator.vibrate(80)}
 async function toggleScan(page){scanning===page?stopScan():startScan(page)}
