@@ -179,8 +179,8 @@ tr.done td{color:#6f6}tr.part td{color:#fc6}
   <div id="adminBox" class="card hide"><h3>账号管理（管理员）</h3><div id="users"></div></div>
 </div></main>
 <canvas id="cap" class="hide"></canvas>
-<script src="/vendor/zxing.min.js"></script>
-<script src="/vendor/tesseract.min.js"></script>
+<script src="/lib/zxing.min.js"></script>
+<script src="/lib/tesseract.min.js"></script>
 <script>
 let me=null;
 const $=id=>document.getElementById(id);
@@ -514,7 +514,7 @@ async function barcodeLoop(page,video){
 async function ocrLoop(page,video){
   if(!window.Tesseract)return;
   try{
-    ocrWorker=ocrWorker||await Tesseract.createWorker('chi_sim+eng',1,{workerPath:'/vendor/worker.min.js',corePath:'/vendor',langPath:'/vendor/tessdata'});
+    ocrWorker=ocrWorker||await Tesseract.createWorker('chi_sim+eng',1,{workerPath:'/lib/worker.min.js',corePath:"/lib",langPath:'/lib/tessdata'});
     while(scanning===page){
       if(!ocrBusy&&video.videoWidth){
         ocrBusy=true;
@@ -799,7 +799,7 @@ function docCanvas(angle,cap=2600,mode='plain'){
 }
 async function getOcrWorker(){
   ocrWorker=ocrWorker||await Tesseract.createWorker('chi_sim+eng',1,
-    {workerPath:'/vendor/worker.min.js',corePath:'/vendor',langPath:'/vendor/tessdata'});
+    {workerPath:'/lib/worker.min.js',corePath:"/lib",langPath:'/lib/tessdata'});
   return ocrWorker;
 }
 async function docOcr(angles,target='doc'){
