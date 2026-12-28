@@ -131,8 +131,8 @@ const hl = html.split("\n");
 const hi = hl.findIndex((l) => l.startsWith("function fixOcrDigits"));
 const helpers = hl.slice(hi, hi + 33).join("\n");
 const docSeg = html.split("// DOCPARSER-BEGIN")[1].split("// DOCPARSER-END")[0];
-const { parseDocText, consensusDoc } = new Function(
-  helpers + docSeg + ";return{parseDocText,consensusDoc}")();
+const { parseDocText, consensusDoc, reconstructDocText } = new Function(
+  helpers + docSeg + ";return{parseDocText,consensusDoc,reconstructDocText}")();
 const slip = [
   "1 301061006301 B1-P2509NW-I-220-2700-CD-V1 PCS 2 2 2122",
   "2 301061025101 B1-P2506W PCS 6 6 2122",
@@ -151,5 +151,36 @@ const cons = consensusDoc([frame(2, 6), frame(2, 1), frame(3, 6)]);
 ok(cons.rows[0].qty === 2 && cons.rows[1].qty === 6, "数量多帧一致才定");
 const tie = consensusDoc([frame(2, 6), frame(3, 6)]);
 ok(!tie.rows[0].qty && tie.rows[1].qty === 6, "数量打平留空不猜");
+
+// ---- words 坐标锚点行重组：倾斜表格右列 y 随 x 下移，words 按列块乱序 ----
+{
+  const rows3 = [
+    ["301061006301", "B1-AAA", "2", "2122"],
+    ["301061025101", "B1-BBB", "6", "2123"],
+    ["301183000201", "F3-CCC", "3", "2124"],
+  ];
+  const slope = 0.05, spacing = 56, anchorCx = 130;
+  const W = (text, x0, cy) => ({ text, bbox: { x0, y0: cy - 9, x1: x0 + text.length * 11, y1: cy + 9 } });
+  const cols = []; // 按列块输出：物料列、描述列、PCS列、数量列、仓位列
+  rows3.forEach((r, i) => cols.push(W(r[0], 60, 100 + i * spacing)));
+  rows3.forEach((r, i) => cols.push(W(r[1], 260, 100 + i * spacing + slope * (293 - anchorCx))));
+  rows3.forEach((r, i) => cols.push(W("PCS", 620, 100 + i * spacing + slope * (636 - anchorCx))));
+  rows3.forEach((r, i) => cols.push(W(r[2], 700, 100 + i * spacing + slope * (705 - anchorCx))));
+  rows3.forEach((r, i) => cols.push(W(r[3], 780, 100 + i * spacing + slope * (802 - anchorCx))));
+  const fallback = cols.map((w) => w.text).join("\n");
+  const doc = parseDocText(reconstructDocText(cols, fallback));
+  ok(doc.rows.length === 3 && rows3.every((r, i) =>
+    doc.rows[i].material === r[0] && doc.rows[i].description === r[1] &&
+    doc.rows[i].qty === +r[2] && doc.rows[i].location === r[3]),
+    "倾斜表格重组后物料-描述-数量-仓位对位不错行");
+  ok(reconstructDocText([], "原文") === "原文" &&
+     reconstructDocText([W("301061006301", 60, 100)], "原文") === "原文",
+     "无words/锚<2回落原文");
+}
+const numDesc = parseDocText(
+  "301061006301 2 PCS 2 2122\n301061025101 2122 PCS 6 2123\n301183000201 B1-220 PCS 3 2124");
+ok(numDesc.rows[0].description === "" && numDesc.rows[1].description === "" &&
+   numDesc.rows[2].description === "B1-220" && numDesc.rows[0].qty === 2,
+   "纯数字描述置空、真描述保留");
 
 console.log("\n全部 " + pass + " 项通过");

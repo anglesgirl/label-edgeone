@@ -644,6 +644,72 @@ async function delUser(name){if(confirm('删除账号 '+name+'？其记录保留
 // ===== 单据解析：免费入库申请单这类表格（退仓部门/物料/描述/数量/单位/工厂/仓位/交货日期）=====
 // DOCPARSER-BEGIN
 function docClean(s){return String(s||'').replace(/[|｜]/g,' ').replace(/\s+/g,' ').trim()}
+// 按 words 坐标锚点行重组：Tesseract 文本常按列块输出（描述/数量/仓位串到下一行），
+// 物料码为行锚，其它词按中心 y 最近锚分配；先粗分配估倾斜斜率再修正重分配。
+// 无 words / 锚 <2 回落原文。未分配词（表头/备注/小计）按 y 聚行保留，免丢表头字段。
+function reconstructDocText(words,fallbackText){
+  const fb=fallbackText||'';
+  if(!Array.isArray(words)||!words.length)return fb;
+  const ws=[];
+  for(const w of words){
+    if(!w||!w.bbox)continue;
+    const t=String(w.text||'').trim();if(!t)continue;
+    const b=w.bbox;
+    if(![b.x0,b.y0,b.x1,b.y1].every(Number.isFinite))continue;
+    ws.push({t,cx:(b.x0+b.x1)/2,cy:(b.y0+b.y1)/2});
+  }
+  const isAnchor=t=>{
+    const m=t.match(/(?<![0-9A-Za-z])([0-9OoIl|SsIi]{12}|[0-9OoIl|SsIi]{10})(?![0-9A-Za-z])/);
+    if(!m)return false;
+    const raw=/^[Ss][Oo0][Il|i1]/.test(m[1])?'3'+m[1].slice(1):m[1];
+    const code=fixOcrDigits(raw);
+    if(!/^\d+$/.test(code))return false;
+    return code.length===12?(/^20\d{10}$/.test(code)||code.endsWith('01')):/^20\d{8}$/.test(code);
+  };
+  const anchors=ws.filter(w=>isAnchor(w.t)).sort((a,b)=>a.cy-b.cy||a.cx-b.cx);
+  if(anchors.length<2)return fb;
+  const median=a=>{const s=[...a].sort((x,y)=>x-y),m=s.length>>1;
+    return s.length%2?s[m]:(s[m-1]+s[m])/2};
+  const diffs=[];
+  for(let i=1;i<anchors.length;i++){
+    const d=anchors[i].cy-anchors[i-1].cy;if(d>4)diffs.push(d);
+  }
+  if(!diffs.length)return fb;
+  const spacing=median(diffs);
+  if(!(spacing>0))return fb;
+  const anchorSet=new Set(anchors),others=ws.filter(w=>!anchorSet.has(w));
+  const nearest=(w,slope)=>{
+    let best=null,bd=Infinity;
+    for(const a of anchors){
+      const d=Math.abs(w.cy-(a.cy+slope*(w.cx-a.cx)));
+      if(d<bd){bd=d;best=a}
+    }
+    return{a:best,d:bd};
+  };
+  // 粗分配估倾斜：拍照倾斜时右列 y 随 x 下移，residual/dx 中位数钳 ±0.1
+  const slopes=[];
+  for(const w of others){
+    const{a,d}=nearest(w,0),dx=w.cx-a.cx;
+    if(d<=0.6*spacing&&Math.abs(dx)>spacing)slopes.push((w.cy-a.cy)/dx);
+  }
+  const slope=slopes.length?Math.max(-0.1,Math.min(0.1,median(slopes))):0;
+  const rows=anchors.map(a=>({y:a.cy,words:[a]}));
+  const rowOf=new Map(anchors.map((a,i)=>[a,rows[i]]));
+  const loose=[];
+  for(const w of others){
+    const{a,d}=nearest(w,slope);
+    if(d<=0.6*spacing)rowOf.get(a).words.push(w);else loose.push(w);
+  }
+  loose.sort((a,b)=>a.cy-b.cy||a.cx-b.cx);
+  const looseLines=[];
+  for(const w of loose){
+    const last=looseLines[looseLines.length-1];
+    if(last&&Math.abs(w.cy-last.y)<=0.5*spacing)last.words.push(w);
+    else looseLines.push({y:w.cy,words:[w]});
+  }
+  return [...rows,...looseLines].sort((a,b)=>a.y-b.y)
+    .map(l=>l.words.sort((a,b)=>a.cx-b.cx).map(w=>w.t).join(' ')).join('\n');
+}
 function parseDocText(text){
   const raw=String(text||'').replace(/\r/g,'');
   const flat=raw.replace(/[ \t]+/g,' ');
@@ -714,6 +780,7 @@ function parseDocText(text){
       .replace(/^(?:物料描述|描述)\s*[:：]?\s*/,'')
       .replace(/^1(?=-)/,'I').replace(/^DD(?=\s)/,'D-').replace(/^[|｜](?=-)/,'').replace(/^[-–—\s]+/,'')
       .replace(/\d{4}\s*[-/.]\s*\d{1,2}\s*[-/.]\s*\d{1,2}/g,'').trim();
+    if(/^[\d\s]+$/.test(row.description))row.description=''; // 数量/仓位串进描述的纯数字不是描述
     if(!row.date)row.date=globalDate;
     const key=row.material+'|'+row.qty+'|'+row.description;
     if(seen.has(key))return;seen.add(key);
@@ -868,9 +935,10 @@ async function docOcr(angles,target='doc'){
     const run=async(angle,cap,mode,label)=>{
       $(ui.msg).textContent='OCR 识别中…（'+label+'）';
       const r=await worker.recognize(docCanvas(angle,cap,mode));
-      const doc=parseDocText(r.data.text);
+      const text=reconstructDocText(r.data.words,r.data.text);
+      const doc=parseDocText(text);
       const score=docScore(doc)+(r.data.confidence||0)/10+kw(r.data.text)*2;
-      results.push({doc,score,angle,text:r.data.text});
+      results.push({doc,score,angle,text});
       return score;
     };
     // 四方向全试不早退：真机单方向常只认1行，早退会把残缺结果当最佳
@@ -923,7 +991,7 @@ async function docLiveMatch(){
       c.width=video.videoWidth*scale;c.height=video.videoHeight*scale;
       c.getContext('2d').drawImage(video,0,0,c.width,c.height);
       const r=await worker.recognize(c);
-      const doc=parseDocText(r.data.text);
+      const doc=parseDocText(reconstructDocText(r.data.words,r.data.text));
       if(doc.rows.length)docs.push(doc);
       const cons=consensusDoc(docs);
       $(ui.msg).textContent='已识别 '+(i+1)+' 帧 · 共识 '+cons.rows.length+
