@@ -173,6 +173,19 @@ ok(!tie.rows[0].qty && tie.rows[1].qty === 6, "数量打平留空不猜");
     doc.rows[i].material === r[0] && doc.rows[i].description === r[1] &&
     doc.rows[i].qty === +r[2] && doc.rows[i].location === r[3]),
     "倾斜表格重组后物料-描述-数量-仓位对位不错行");
+  // 倾斜位移≈行距：右列（仓位 cx≈802）下移约一个行距（0.083×676≈56=spacing），
+  // residual 估法会把右列吸进下一行、斜率估≈0；列内按序对位须保住不错行。
+  const steep = 0.083, cols2 = [];
+  rows3.forEach((r, i) => cols2.push(W(r[0], 60, 100 + i * spacing)));
+  rows3.forEach((r, i) => cols2.push(W(r[1], 260, 100 + i * spacing + steep * (293 - anchorCx))));
+  rows3.forEach((r, i) => cols2.push(W("PCS", 620, 100 + i * spacing + steep * (636 - anchorCx))));
+  rows3.forEach((r, i) => cols2.push(W(r[2], 700, 100 + i * spacing + steep * (705 - anchorCx))));
+  rows3.forEach((r, i) => cols2.push(W(r[3], 780, 100 + i * spacing + steep * (802 - anchorCx))));
+  const doc2 = parseDocText(reconstructDocText(cols2, cols2.map((w) => w.text).join("\n")));
+  ok(doc2.rows.length === 3 && rows3.every((r, i) =>
+    doc2.rows[i].material === r[0] && doc2.rows[i].description === r[1] &&
+    doc2.rows[i].qty === +r[2] && doc2.rows[i].location === r[3]),
+    "倾斜位移≈行距时列内对位保描述/数量/仓位不错行");
   ok(reconstructDocText([], "原文") === "原文" &&
      reconstructDocText([W("301061006301", 60, 100)], "原文") === "原文",
      "无words/锚<2回落原文");

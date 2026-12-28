@@ -646,6 +646,10 @@ async function delUser(name){if(confirm('删除账号 '+name+'？其记录保留
 function docClean(s){return String(s||'').replace(/[|｜]/g,' ').replace(/\s+/g,' ').trim()}
 // 按 words 坐标锚点行重组：Tesseract 文本常按列块输出（描述/数量/仓位串到下一行），
 // 物料码为行锚，其它词按中心 y 最近锚分配；先粗分配估倾斜斜率再修正重分配。
+// 倾斜位移≈行距时右列被吸进下一行、residual 反而小，斜率会估≈0 整列串行——
+// 故先做列内按序对位：词按中心 x 聚列（相邻 cx 差 ≤60 同列），列内词数==锚行数
+// 且列内无锚词时，第 n 个词（按中心 y 序）直接对第 n 行锚，并用对位估斜率
+// （优先于 residual 估法），对位覆盖最近锚分配。
 // 无 words / 锚 <2 回落原文。未分配词（表头/备注/小计）按 y 聚行保留，免丢表头字段。
 function reconstructDocText(words,fallbackText){
   const fb=fallbackText||'';
@@ -686,17 +690,39 @@ function reconstructDocText(words,fallbackText){
     }
     return{a:best,d:bd};
   };
-  // 粗分配估倾斜：拍照倾斜时右列 y 随 x 下移，residual/dx 中位数钳 ±0.1
-  const slopes=[];
-  for(const w of others){
-    const{a,d}=nearest(w,0),dx=w.cx-a.cx;
-    if(d<=0.6*spacing&&Math.abs(dx)>spacing)slopes.push((w.cy-a.cy)/dx);
+  // 列内按序对位：按 cx 排序链式聚列（相邻 cx 差 ≤60 同列）；
+  // 整列词数与锚行数相等且列内无锚词时，按 cy 序第 n 个词对第 n 行锚。
+  const forced=new Map(),colSlopes=[];
+  const columns=[];
+  for(const w of [...ws].sort((a,b)=>a.cx-b.cx||a.cy-b.cy)){
+    const col=columns[columns.length-1];
+    if(col&&w.cx-col[col.length-1].cx<=60)col.push(w);else columns.push([w]);
   }
-  const slope=slopes.length?Math.max(-0.1,Math.min(0.1,median(slopes))):0;
+  for(const col of columns){
+    if(col.length!==anchors.length||col.some(w=>anchorSet.has(w)))continue;
+    [...col].sort((a,b)=>a.cy-b.cy||a.cx-b.cx).forEach((w,i)=>{
+      forced.set(w,anchors[i]);
+      const dx=w.cx-anchors[i].cx;
+      if(Math.abs(dx)>spacing)colSlopes.push((w.cy-anchors[i].cy)/dx);
+    });
+  }
+  // 估倾斜：优先对位斜率（位移≈行距时 residual 估法失效）；无对位样本才粗分配
+  // residual/dx 中位数，两者都钳 ±0.1。
+  let slope;
+  if(colSlopes.length)slope=Math.max(-0.1,Math.min(0.1,median(colSlopes)));
+  else{
+    const slopes=[];
+    for(const w of others){
+      const{a,d}=nearest(w,0),dx=w.cx-a.cx;
+      if(d<=0.6*spacing&&Math.abs(dx)>spacing)slopes.push((w.cy-a.cy)/dx);
+    }
+    slope=slopes.length?Math.max(-0.1,Math.min(0.1,median(slopes))):0;
+  }
   const rows=anchors.map(a=>({y:a.cy,words:[a]}));
   const rowOf=new Map(anchors.map((a,i)=>[a,rows[i]]));
   const loose=[];
   for(const w of others){
+    if(forced.has(w)){rowOf.get(forced.get(w)).words.push(w);continue}
     const{a,d}=nearest(w,slope);
     if(d<=0.6*spacing)rowOf.get(a).words.push(w);else loose.push(w);
   }
