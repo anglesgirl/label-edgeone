@@ -126,4 +126,30 @@ const sid2 = r2.data.session.id;
 r2 = await call("match/sessions/" + sid2, { method: "DELETE", cookie: alice });
 ok(r2.status === 200, "删除未完成会话");
 
+// ---- 单据解析：退料单列序（PCS 后需求数量）+ 多帧共识 ----
+const hl = html.split("\n");
+const hi = hl.findIndex((l) => l.startsWith("function fixOcrDigits"));
+const helpers = hl.slice(hi, hi + 33).join("\n");
+const docSeg = html.split("// DOCPARSER-BEGIN")[1].split("// DOCPARSER-END")[0];
+const { parseDocText, consensusDoc } = new Function(
+  helpers + docSeg + ";return{parseDocText,consensusDoc}")();
+const slip = [
+  "1 301061006301 B1-P2509NW-I-220-2700-CD-V1 PCS 2 2 2122",
+  "2 301061025101 B1-P2506W PCS 6 6 2122",
+  "25 301183000201 F3-CM2100ADN PCS 2 2 2122",
+  "小计 38",
+].join("\n");
+const parsed = parseDocText(slip);
+ok(parsed.rows.length === 3 && parsed.rows[0].qty === 2 &&
+   parsed.rows[1].qty === 6 && parsed.rows[2].qty === 2 &&
+   parsed.rows[0].location === "2122", "退料单PCS后需求数量/仓位，小计不挂行");
+const frame = (q1, q2) => ({ rows: [
+  { material: "301061006301", qty: q1 },
+  { material: "301061025101", qty: q2 },
+]});
+const cons = consensusDoc([frame(2, 6), frame(2, 1), frame(3, 6)]);
+ok(cons.rows[0].qty === 2 && cons.rows[1].qty === 6, "数量多帧一致才定");
+const tie = consensusDoc([frame(2, 6), frame(3, 6)]);
+ok(!tie.rows[0].qty && tie.rows[1].qty === 6, "数量打平留空不猜");
+
 console.log("\n全部 " + pass + " 项通过");

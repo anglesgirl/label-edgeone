@@ -81,6 +81,8 @@ tr.done td{color:#6f6}tr.part td{color:#fc6}
       <label>单名/单号（自填，如 SAP费用性退料申请单）</label><input id="m_title" placeholder="对单名称">
       <label>① 拍单据/选图识别</label>
       <input id="mFile" type="file" accept="image/*" capture="environment" onchange="docPicked(this,'match')">
+      <div class="row"><button onclick="docLiveMatch()">🎥 动态多帧扫单（数量重复一致才定）</button></div>
+      <video id="mLiveVideo" class="hide" playsinline muted style="width:100%"></video>
       <img id="mImg" alt="单据照片">
       <div class="row"><button class="gray" onclick="docRotate(-90,'match')">↺ 左转重认</button>
       <button class="gray" onclick="docRotate(90,'match')">↻ 右转重认</button></div>
@@ -198,7 +200,7 @@ api('me').then(d=>enter(d.user)).catch(()=>{});
 
 // ===== 解析规则：移植原 label-scanner LabelParser / TrayCodeParser =====
 // PARSER-BEGIN
-function fixOcrDigits(s){return String(s).replace(/[Oo]/g,'0').replace(/[Il|]/g,'1')
+function fixOcrDigits(s){return String(s).replace(/[Oo]/g,'0').replace(/[Il|i]/g,'1')
   .replace(/[Ss]/g,'5').replace(/g/g,'9').replace(/B/g,'8')}
 function validYmd(yIn,m,d){const y=(yIn>=2820&&yIn<=2829)?yIn-800:yIn; // 282x=OCR把0读成8，纠回202x（vc60）
   if(y<2020||y>2029||m<1||m>12||d<1)return null; // 年份只认202x，其余留空不填错
@@ -667,8 +669,10 @@ function parseDocText(text){
   for(const d in dateCount)if(!globalDate||dateCount[d]>dateCount[globalDate])globalDate=d;
   // 物料编码锚点切行：12位（或10位补01），容忍 OCR 把 0 读成 O、1 读成 l
   const anchors=[];
-  for(const am of flat.matchAll(/(?<![0-9A-Za-z])([0-9OoIl|]{12}|[0-9OoIl|]{10})(?![0-9A-Za-z])/g)){
-    const code=fixOcrDigits(am[1]);
+  for(const am of flat.matchAll(/(?<![0-9A-Za-z])([0-9OoIl|SsIi]{12}|[0-9OoIl|SsIi]{10})(?![0-9A-Za-z])/g)){
+    // 301 开头物料首位 3 常被读成 s（soi06i006301），s 后跟 01 时纠回 3，其余 s=5
+    const rawCode=/^[Ss][Oo0][Il|i1]/.test(am[1])?'3'+am[1].slice(1):am[1];
+    const code=fixOcrDigits(rawCode);
     if(!/^\d+$/.test(code))continue;
     if(code.length===12&&!/^20\d{10}$/.test(code)&&!code.endsWith('01'))continue;
     if(code.length===10&&!/^20\d{8}$/.test(code))continue;
@@ -681,9 +685,18 @@ function parseDocText(text){
     seg=seg.split(/\n\s*(?:备注|申请人|审核|仓管员|财务)/)[0];
     const row={material:a.code,description:'',qty:'',unit:'',factory:'',location:'',date:''};
     const dIn=extractDateInline(seg);if(dIn)row.date=dIn;
-    // 数量+单位：374 PCS（单位也可能中文）
-    const qm=seg.match(/(?<![\d.])(\d{1,7})\s*(PCS|PC|个|件|箱|包|套|台|只|条|卷)(?![A-Za-z])/i);
+    // 数量两种列序：①退料单 PCS 2 (手写数) 2122 单位在前需求数量紧跟；
+    // ②免费入库单 374 PCS 6013 3511 数量紧贴单位前。PCS 后 4 位是工厂码不算数量。
     let descEnd=seg.length;
+    const pm=seg.match(/PCS[.,]?[ \t]*(\d{1,3})(?!\d)/i);
+    if(pm){row.qty=+pm[1];row.unit='PCS';descEnd=pm.index;
+      // 仓位只在 PCS 同一行找，段里下一行描述的 2336/2100 不是仓位
+      const tail=seg.slice(pm.index+pm[0].length).split('\n')[0];
+      const loc=[...tail.matchAll(/(?<!\d)(\d{4})(?!\d)/g)]
+        .map(x=>x[1]).find(c=>!(row.date&&c===row.date.slice(0,4)));
+      if(loc)row.location=loc;
+    }
+    const qm=row.qty?'':seg.match(/(?<![\d.])(\d{1,7})\s*(PCS|PC|个|件|箱|包|套|台|只|条|卷)(?![A-Za-z])/i);
     if(qm){row.qty=+qm[1];row.unit=/^pc/i.test(qm[2])?'PCS':qm[2];descEnd=qm.index;
       // 单位之后：工厂、仓位两个4位码（6013 3511），也可能粘连成8位
       const tail=seg.slice(qm.index+qm[0].length);
@@ -706,8 +719,11 @@ function parseDocText(text){
     if(seen.has(key))return;seen.add(key);
     doc.rows.push(row);
   });
-  // 数量列被 OCR 成独立块时行内切不到：全文数量+单位序列按行序兜底
-  const qtySeq=[...flat.matchAll(/(?<![\d.])(\d{1,7})\s*(PCS|PC|个|件|箱|包|套|台|只|条|卷)(?![A-Za-z])/gi)]
+  // 数量列被 OCR 成独立块时行内切不到：全文数量序列按行序兜底（两种列序）
+  const qtySeqAfter=[...flat.matchAll(/PCS[.,]?[ \t]*(\d{1,3})(?!\d)/gi)]
+    .map(x=>({qty:+x[1],unit:'PCS'}));
+  const qtySeq=(doc.rows.length&&qtySeqAfter.length===doc.rows.length)?qtySeqAfter:
+    [...flat.matchAll(/(?<![\d.])(\d{1,7})\s*(PCS|PC|个|件|箱|包|套|台|只|条|卷)(?![A-Za-z])/gi)]
     .map(x=>({qty:+x[1],unit:/^pc/i.test(x[2])?'PCS':x[2]}));
   if(doc.rows.length&&qtySeq.length===doc.rows.length){
     // 数量个数与行数相等：按序就是每行数量（列块 OCR 时行内切的会错位，以序列为准）
@@ -742,6 +758,44 @@ function mergeDoc(docs){
       else for(const f of['description','qty','unit','factory','location','date'])
         if(!cur[f]&&r[f])cur[f]=r[f];
     }
+  }
+  return out;
+}
+// 多帧共识（同 App vc72）：行 ≥2 帧出现才收，数量同一读数 ≥2 帧一致
+// 且严格最高才定，打平/单次留空不猜。同物料多行按帧内出现序对位。
+function consensusDoc(docs){
+  const usable=docs.filter(d=>d&&d.rows&&d.rows.length);
+  if(usable.length<=1)return usable[0]||{docType:'',dept:'',applicant:'',remark:'',rows:[]};
+  const out={docType:'',dept:'',applicant:'',remark:'',rows:[]};
+  for(const d of usable)for(const f of['docType','dept','applicant','remark'])
+    if(!out[f]&&d[f])out[f]=d[f];
+  const order=[],seen=new Map(),qtyVotes=new Map(),fieldVotes=new Map();
+  const vote=(map,key,val)=>{if(!val)return;const m=map.get(key)||new Map();
+    m.set(val,(m.get(val)||0)+1);map.set(key,m)};
+  for(const d of usable){
+    const nth=new Map();
+    for(const r of d.rows){
+      const k=nth.get(r.material)||0;nth.set(r.material,k+1);
+      const key=r.material+'#'+k;
+      if(!seen.has(key))order.push(key);
+      seen.set(key,(seen.get(key)||0)+1);
+      if(r.qty)vote(qtyVotes,key,+r.qty);
+      for(const f of['description','unit','factory','location','date'])
+        vote(fieldVotes,key+'|'+f,r[f]);
+    }
+  }
+  const top=m=>{if(!m)return'';let best='',n=0,tie=false;
+    for(const[v,c]of m){if(c>n){best=v;n=c;tie=false}else if(c===n)tie=true}
+    return tie?'':best};
+  for(const key of order){
+    if(seen.get(key)<2)continue;
+    const qm=qtyVotes.get(key);
+    let qty='';if(qm){const t=top(qm);if(t!==''&&qm.get(t)>=2)qty=t}
+    const row={material:key.split('#')[0],qty};
+    for(const f of['description','unit','factory','location','date'])
+      row[f]=top(fieldVotes.get(key+'|'+f))||'';
+    if(!row.unit)row.unit='PCS';
+    out.rows.push(row);
   }
   return out;
 }
@@ -828,14 +882,15 @@ async function docOcr(angles,target='doc'){
     await run(bestAngle,1600,'plain','缩小重认');
     results.sort((a,b)=>b.score-a.score);
     let merged=mergeDoc(results.map(r=>r.doc));
-    // 对单：同一物料多行（退料单常见）mergeDoc 按物料并集会并掉行；
-    // 最佳单次结果行数更多时以它为准，缺字段从合并结果按物料补
-    if(target==='match'&&results[0].doc.rows.length>merged.rows.length){
-      const byMat=new Map(merged.rows.map(r=>[r.material,r]));
-      merged={...merged,rows:results[0].doc.rows.map(r=>{
-        const m=byMat.get(r.material)||{};const c={...r};
-        for(const f of['description','qty','unit','factory','location','date'])if(!c[f]&&m[f])c[f]=m[f];
-        return c})};
+    // 对单多帧共识：最佳方向三变体（原图/灰度/缩小）当三帧，
+    // 数量重复一致才定；共识行太少（<最佳单次一半）说明变体质量差，
+    // 回落最佳单次结果，数量靠预览核对。
+    if(target==='match'){
+      const frames=results.filter(r=>r.angle===bestAngle).map(r=>r.doc);
+      const cons=consensusDoc(frames);
+      if(cons.rows.length>=Math.ceil(results[0].doc.rows.length/2)&&cons.rows.length)
+        merged=cons;
+      else merged=results[0].doc;
     }
     docAngle=bestAngle;$(ui.raw).value=results[0].text;
     // 预览图自动转正到最佳方向
@@ -848,6 +903,48 @@ async function docOcr(angles,target='doc'){
   docBusy=false;
 }
 function docReparse(target='doc'){docShow(parseDocText($(DOCUI[target].raw).value),target)}
+// 动态多帧扫单（线上版，同 App）：直播抓 6 帧逐帧 OCR，共识后填预览
+let docLiveStream=null;
+async function docLiveMatch(){
+  if(docBusy)return;docBusy=true;
+  const video=$('mLiveVideo'),ui=DOCUI.match;
+  try{
+    docLiveStream=await navigator.mediaDevices.getUserMedia(
+      {video:{facingMode:'environment',width:{ideal:2560},height:{ideal:1440}},audio:false});
+    video.srcObject=docLiveStream;video.classList.remove('hide');
+    await video.play();
+    const worker=await getOcrWorker();
+    await worker.setParameters({tessedit_pageseg_mode:'3'});
+    const docs=[];
+    for(let i=0;i<6;i++){
+      $(ui.msg).textContent='动态多帧识别中…第 '+(i+1)+'/6 帧，保持单据稳定';
+      const scale=Math.min(1,2000/Math.max(video.videoWidth,video.videoHeight));
+      const c=document.createElement('canvas');
+      c.width=video.videoWidth*scale;c.height=video.videoHeight*scale;
+      c.getContext('2d').drawImage(video,0,0,c.width,c.height);
+      const r=await worker.recognize(c);
+      const doc=parseDocText(r.data.text);
+      if(doc.rows.length)docs.push(doc);
+      const cons=consensusDoc(docs);
+      $(ui.msg).textContent='已识别 '+(i+1)+' 帧 · 共识 '+cons.rows.length+
+        ' 行 · 数量已定 '+cons.rows.filter(x=>x.qty).length+'/'+cons.rows.length+' 行';
+      await new Promise(res=>setTimeout(res,600));
+    }
+    const merged=consensusDoc(docs);
+    if(merged.rows.length){
+      docShow(merged,'match');
+      $(ui.msg).innerHTML='<span class="ok">多帧共识 '+merged.rows.length+
+        ' 行，数量未一致的行请手填，核对后生成对单表</span>';
+    }else{
+      $(ui.msg).innerHTML='<span class="warn">没读到物料行，对准整张单据重试，或拍单据/粘贴文本</span>';
+    }
+  }catch(e){
+    $(ui.msg).innerHTML='<span class="warn">动态多帧失败：'+esc(e.message)+'，改用拍单据</span>';
+  }finally{
+    if(docLiveStream){docLiveStream.getTracks().forEach(t=>t.stop());docLiveStream=null}
+    video.classList.add('hide');docBusy=false;
+  }
+}
 function docShow(doc,target='doc'){
   const ui=DOCUI[target];
   $(ui.docType).value=doc.docType||ui.defType;
