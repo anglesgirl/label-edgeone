@@ -1,1 +1,1 @@
-{"name":"label-edgeone","version":"1.0.0","private":true}
+{"name":"label-edgeone","private":true,"scripts":{"test":"node test/match.test.mjs"},"version":"1.0.0"}

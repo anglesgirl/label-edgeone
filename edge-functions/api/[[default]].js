@@ -101,9 +101,11 @@ function validRecord(r) {
   r.material = normMaterial(r.material);
   if (!/^(\d{12}|\d{9}01)$/.test(r.material)) return "物料编码须为 10 位（自动补 01）或 12 位";
   if (r.ean69 && !/^69\d{11}$/.test(r.ean69)) return "69 码须为 13 位 69 开头";
-  // 单据入库没有托盘，仓位顶托盘位；扫标签仍必须先扫托盘
-  if (r.source === "doc" && !String(r.tray || "").trim()) r.tray = String(r.location || "").trim();
-  if (!String(r.tray || "").trim()) return r.source === "doc" ? "仓位不能为空" : "先扫托盘号";
+  // 单据/对单入库没有托盘，仓位顶托盘位；扫标签仍必须先扫托盘
+  if ((r.source === "doc" || r.source === "match") && !String(r.tray || "").trim())
+    r.tray = String(r.location || "").trim();
+  if (!String(r.tray || "").trim())
+    return r.source === "doc" ? "仓位不能为空" : r.source === "match" ? "仓位不能为空" : "先扫托盘号";
   if (r.date && !/^\d{4}-\d{2}-\d{2}$/.test(r.date)) return "日期格式不对";
   r.qty = Math.max(1, Math.min(100000, parseInt(r.qty, 10) || 1));
   for (const f of ["model", "tray", "sn", "box", "note", "source", "docType", "dept",
@@ -224,7 +226,7 @@ async function handle(context) {
     let keys = await klistKeys(owner ? recPrefix(owner) : "rec_");
     keys.sort((a, b) => b.split("_").pop().localeCompare(a.split("_").pop()));
     let recs = await kgetMany(keys.slice(0, q ? 1000 : limit));
-    if (q) recs = recs.filter((r) => [r.material, r.model, r.ean69, r.tray, r.sn, r.box, r.note, r.owner, r.date, r.dept, r.description, r.factory, r.location, r.applicant, r.docType]
+    if (q) recs = recs.filter((r) => [r.material, r.model, r.ean69, r.tray, r.sn, r.box, r.note, r.owner, r.date, r.dept, r.description, r.factory, r.location, r.applicant, r.docType, r.source]
       .some((f) => String(f || "").toLowerCase().includes(q)));
     recs.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
     return json({ ok: true, records: recs.slice(0, limit) });
@@ -284,6 +286,137 @@ async function handle(context) {
     r.updatedAt = Date.now();
     await kput(key, r);
     return json({ ok: true, record: r });
+  }
+
+  // ===== 对单匹配会话：match_<owner编码>_<id>，只操作自己的（admin 也不看他人对单）=====
+  const matchPrefix = (owner) => "match_" + ukey(owner).slice(5) + "_";
+  const cleanStr = (v, n = 120) => String(v || "").trim().slice(0, n);
+  function validMatchRows(rows) {
+    if (!Array.isArray(rows) || !rows.length) return "对单表没有物料行";
+    if (rows.length > 200) return "一张单最多 200 行";
+    let total = 0;
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      r.material = normMaterial(r.material);
+      if (!/^(\d{12}|\d{9}01)$/.test(r.material)) return "第 " + (i + 1) + " 行物料编码须为 10 位（自动补 01）或 12 位";
+      r.qty = parseInt(r.qty, 10);
+      if (!(r.qty >= 1 && r.qty <= 100000)) return "第 " + (i + 1) + " 行数量至少 1";
+      total += r.qty;
+      if (r.date && !/^\d{4}-\d{2}-\d{2}$/.test(r.date)) return "第 " + (i + 1) + " 行日期格式不对";
+      for (const f of ["unit", "factory", "location"]) r[f] = cleanStr(r[f]);
+      r.description = cleanStr(r.description, 300); r.date = cleanStr(r.date, 10);
+    }
+    if (total > 5000) return "一张单应收总数最多 5000 台";
+    return null;
+  }
+  // entries 服务端复验：与前端 matchAdd 同规则，防绕过/脏数据落 KV
+  function validMatchEntries(s, entries) {
+    if (!Array.isArray(entries)) return "已扫清单格式不对";
+    if (entries.length > 5000) return "已扫台数超限";
+    const sns = new Set(), perRow = s.rows.map(() => 0);
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      e.material = normMaterial(e.material);
+      e.sn = cleanStr(e.sn, 64).replace(/\s+/g, "").toUpperCase();
+      if (!e.material || !e.sn) return "第 " + (i + 1) + " 台物料号和序列号必须齐全";
+      if (!/^[A-Za-z0-9._-]+$/.test(e.sn)) return "序列号 " + e.sn + " 含非法字符";
+      if (sns.has(e.sn)) return "序列号 " + e.sn + " 重复";
+      sns.add(e.sn);
+      e.rowIndex = parseInt(e.rowIndex, 10);
+      const row = s.rows[e.rowIndex];
+      if (!row || normMaterial(row.material) !== e.material)
+        return "物料 " + e.material + " 不在这张单上或行号不对";
+      if (++perRow[e.rowIndex] > row.qty) return "物料 " + e.material + " 超过单上数量";
+      if (e.date && !/^\d{4}-\d{2}-\d{2}$/.test(e.date)) return "第 " + (i + 1) + " 台日期格式不对";
+      if (e.ean69 && !/^69\d{11}$/.test(e.ean69)) return "第 " + (i + 1) + " 台 69 码不对";
+      e.date = cleanStr(e.date, 10); e.model = cleanStr(e.model); e.ean69 = cleanStr(e.ean69, 13);
+      e.at = +e.at || Date.now();
+    }
+    return null;
+  }
+  const matchComplete = (s) => s.rows.length > 0 &&
+    s.rows.every((r, i) => s.entries.filter((e) => e.rowIndex === i).length >= r.qty);
+  async function getOwnMatch(id) {
+    const key = matchPrefix(me.username) + id;
+    const s = await kget(key);
+    return s && s.owner === me.username ? { key, s } : { key, s: null };
+  }
+  if (path === "match/sessions" && method === "GET") {
+    const sessions = await klist(matchPrefix(me.username));
+    sessions.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    return json({ ok: true, sessions });
+  }
+  if (path === "match/sessions" && method === "POST") {
+    const rows = Array.isArray(body.rows) ? body.rows.map((r) => ({ ...r })) : [];
+    const bad = validMatchRows(rows);
+    if (bad) return err(bad);
+    const doc = body.doc || {};
+    const s = {
+      id: Date.now().toString(36) + rand(4), owner: me.username,
+      title: cleanStr(body.title) || cleanStr(doc.docType) || "未命名对单",
+      doc: { docType: cleanStr(doc.docType), dept: cleanStr(doc.dept),
+        applicant: cleanStr(doc.applicant), remark: cleanStr(doc.remark, 300) },
+      rows, entries: [], status: "open",
+      createdAt: Date.now(), updatedAt: Date.now(), confirmedAt: null, recordCount: 0,
+    };
+    await kput(matchPrefix(me.username) + s.id, s);
+    return json({ ok: true, session: s });
+  }
+  const matchConfirm = path.match(/^match\/sessions\/([\w-]+)\/confirm$/);
+  if (matchConfirm && method === "POST") {
+    const { key, s } = await getOwnMatch(matchConfirm[1]);
+    if (!s) return err("对单会话不存在", 404);
+    // 防重复提交：已确认直接回原结果，不再入库
+    if (s.status === "completed")
+      return json({ ok: true, already: true, count: s.recordCount || s.entries.length, session: s });
+    const badE = validMatchEntries(s, s.entries);
+    if (badE) return err(badE);
+    if (!matchComplete(s)) {
+      const need = s.rows.reduce((a, r) => a + r.qty, 0);
+      return err("还没对齐：应收 " + need + " 台，已扫 " + s.entries.length + " 台，还差 " + (need - s.entries.length) + " 台");
+    }
+    // 确认时才入库：每 SN 一行，同 records/batch 口径，source=match 标注对单；
+    // record id 由会话 id+序号确定，中途失败重试覆盖同一批，不产生重复记录
+    const recs = [];
+    for (let i = 0; i < s.entries.length; i++) {
+      const e = s.entries[i], row = s.rows[e.rowIndex];
+      const r = {
+        material: e.material, sn: e.sn, qty: 1, unit: row.unit || "PCS",
+        description: row.description || "", factory: row.factory || "",
+        location: row.location || "", tray: row.location || s.title || "对单",
+        date: e.date || row.date || "", model: e.model || "", ean69: e.ean69 || "",
+        source: "match", docType: s.doc.docType || "", dept: s.doc.dept || "",
+        applicant: s.doc.applicant || "",
+        note: "对单匹配确认：" + s.title + (s.doc.remark ? "；" + s.doc.remark : ""),
+      };
+      const bad = validRecord(r);
+      if (bad) return err("第 " + (i + 1) + " 台（" + e.sn + "）：" + bad);
+      const rec = toRecord(r, me.username, i);
+      rec.id = "m" + s.id + "_" + i;
+      recs.push(rec);
+    }
+    for (const rec of recs) await kput(recPrefix(me.username) + rec.id, rec);
+    s.status = "completed"; s.confirmedAt = Date.now();
+    s.recordCount = recs.length; s.updatedAt = Date.now();
+    await kput(key, s);
+    return json({ ok: true, count: recs.length, session: s });
+  }
+  const matchOne = path.match(/^match\/sessions\/([\w-]+)$/);
+  if (matchOne && (method === "GET" || method === "PUT" || method === "DELETE")) {
+    const { key, s } = await getOwnMatch(matchOne[1]);
+    if (!s) return err("对单会话不存在", 404);
+    if (method === "GET") return json({ ok: true, session: s });
+    if (s.status === "completed") return err("已确认完成，只读，不能修改或删除", 409);
+    if (method === "DELETE") { await kdel(key); return json({ ok: true }); }
+    // PUT 只更新已扫清单；baseUpdatedAt 防两个页面互相覆盖
+    if (body.baseUpdatedAt && body.baseUpdatedAt !== s.updatedAt)
+      return err("会话已被别处更新，请刷新后继续", 409);
+    const entries = Array.isArray(body.entries) ? body.entries.map((e) => ({ ...e })) : null;
+    const bad = validMatchEntries(s, entries);
+    if (bad) return err(bad);
+    s.entries = entries; s.updatedAt = Date.now();
+    await kput(key, s);
+    return json({ ok: true, session: s });
   }
 
   if (path.startsWith("admin/")) {

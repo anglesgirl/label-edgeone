@@ -19,6 +19,12 @@ textarea{font-size:14px;padding:10px;width:100%;box-sizing:border-box;border-rad
 .docrow input{padding:7px;font-size:15px}
 #docImg{width:100%;border-radius:12px;display:none}
 .modebtn.on{background:#1a6fd4}.modebtn:not(.on){background:#333}
+.mrow{border:1px solid #333;border-radius:10px;padding:10px;margin:8px 0}
+.mrow input{padding:7px;font-size:15px}
+#mImg{width:100%;border-radius:12px;display:none}
+tr.done td{color:#6f6}tr.part td{color:#fc6}
+.progress{height:10px;background:#333;border-radius:5px;overflow:hidden;margin:8px 0}
+.progress>div{height:100%;background:#1a6fd4}
 </style></head><body><main>
 <h2>标签扫码录入</h2>
 <div id="auth" class="card">
@@ -32,7 +38,8 @@ textarea{font-size:14px;padding:10px;width:100%;box-sizing:border-box;border-rad
 <div id="app" class="hide">
   <div class="row"><span id="who"></span><button class="gray" onclick="logout()">退出</button></div>
   <div class="row"><button id="modeLabel" class="modebtn on" onclick="setMode('label')">扫标签入库</button>
-  <button id="modeDoc" class="modebtn" onclick="setMode('doc')">单据识别入库</button></div>
+  <button id="modeDoc" class="modebtn" onclick="setMode('doc')">单据识别入库</button>
+  <button id="modeMatch" class="modebtn" onclick="setMode('match')">对单匹配</button></div>
 
   <!-- 单据识别：拍照/选图 -> OCR -> 预览确认 -> 按行入库 -->
   <div id="pageDoc" class="hide">
@@ -57,6 +64,74 @@ textarea{font-size:14px;padding:10px;width:100%;box-sizing:border-box;border-rad
       <div class="row"><button class="gray" onclick="docAddRow()">＋ 加一行</button>
       <button onclick="docSave()">确认入库</button></div>
       <div id="docSaveMsg"></div>
+    </div>
+  </div>
+
+  <!-- 对单匹配：导入单据生成对单表 -> 逐台扫物料+SN 匹配计数 -> 齐了签名确认入库 -->
+  <div id="pageMatch" class="hide">
+    <div class="card"><div class="big">对单匹配</div>
+      <small>退货/退料单先变成对单表，再逐台扫每台货的物料号+序列号与单匹配计数，全部齐了才能签名确认放行。未完成会话保存在账号下，刷新/重进可恢复。</small>
+      <div class="row"><button onclick="matchNew()">＋ 新建对单</button>
+      <button class="gray" onclick="loadMatchSessions()">刷新列表</button></div>
+      <div id="matchList"><small>加载中…</small></div>
+    </div>
+
+    <div id="matchImport" class="card hide">
+      <h3>新建对单：导入单据</h3>
+      <label>单名/单号（自填，如 SAP费用性退料申请单）</label><input id="m_title" placeholder="对单名称">
+      <label>① 拍单据/选图识别</label>
+      <input id="mFile" type="file" accept="image/*" capture="environment" onchange="docPicked(this,'match')">
+      <img id="mImg" alt="单据照片">
+      <div class="row"><button class="gray" onclick="docRotate(-90,'match')">↺ 左转重认</button>
+      <button class="gray" onclick="docRotate(90,'match')">↻ 右转重认</button></div>
+      <div id="mMsg" class="hit"></div>
+      <details><summary>OCR 原文（可改后重新解析）</summary>
+        <textarea id="mRaw" rows="8"></textarea>
+        <button class="gray" onclick="docReparse('match')">按原文重新解析</button></details>
+      <label>② 或粘贴文本解析（每行含物料编码与数量即可）</label>
+      <textarea id="mPaste" rows="5" placeholder="粘贴单据文本…"></textarea>
+      <div class="row"><button class="gray" onclick="matchPasteParse()">解析粘贴文本</button>
+      <button class="gray" onclick="matchManual()">③ 逐行手填</button></div>
+    </div>
+
+    <div id="mPreview" class="card hide">
+      <h3>对单表预览（可改物料/数量、加删行，确认后生成对单表）</h3>
+      <div class="row"><div><label>单据类型</label><input id="m_docType"></div>
+      <div><label>退仓部门</label><input id="m_dept"></div>
+      <div><label>申请人</label><input id="m_applicant"></div></div>
+      <label>备注</label><input id="m_remark">
+      <div id="mRows" oninput="matchPreviewTotals()"></div>
+      <div id="mTotals" class="big"></div>
+      <div class="row"><button class="gray" onclick="docAddRow({},'match')">＋ 加一行</button>
+      <button onclick="matchCreate()">确认生成对单表</button></div>
+      <div id="mCreateMsg"></div>
+    </div>
+
+    <div id="matchSession" class="card hide">
+      <div class="row"><span class="big" id="msTitle"></span>
+      <button class="gray" style="width:auto" onclick="matchBack()">← 对单列表</button></div>
+      <div id="msMeta"><small></small></div>
+      <div class="progress"><div id="msBar" style="width:0%"></div></div>
+      <div id="msProgress" class="big"></div>
+      <div id="msTable"></div>
+      <div id="msScan">
+        <video id="videoMatch" playsinline muted></video>
+        <div class="row"><button id="scanMatchBtn" onclick="toggleScan('match')">开始扫下一台</button></div>
+        <div id="matchHits" class="hit"><small>逐台扫标签：物料号+序列号都确认才计入，缺任一不计数。</small></div>
+        <div class="row"><div><label>物料编码（10位自动补01）</label><input id="m_material"></div>
+        <div><label>序列号</label><input id="m_sn"></div></div>
+        <div class="row"><div><label>生产日期（可选）</label><input id="m_date" type="date"></div>
+        <div><label>型号（可选）</label><input id="m_model"></div>
+        <div><label>69码（可选）</label><input id="m_ean69"></div></div>
+        <div id="mCrossMsg" class="warn"></div>
+        <div class="row"><button onclick="matchManualAdd()">计入这一台（手动兜底）</button>
+        <button class="gray" style="width:auto" onclick="matchClearInputs()">清空</button></div>
+        <div id="msMsg" class="hit"></div>
+      </div>
+      <h3>已扫序列号</h3>
+      <div id="msEntries"><small>还没扫</small></div>
+      <button id="msConfirm" onclick="matchConfirm()" disabled>确认签名放行</button>
+      <div id="msConfirmMsg"></div>
     </div>
   </div>
 
@@ -118,7 +193,7 @@ async function logout(){await api('logout',{method:'POST'});location.reload()}
 function enter(u){me=u;$('auth').classList.add('hide');$('app').classList.remove('hide');
   $('who').textContent=u.username+(u.role==='admin'?'（管理员）':'');
   if(u.role==='admin'){$('adminBox').classList.remove('hide');$('recTitle').textContent='全部记录';loadUsers()}
-  loadRecords()}
+  loadRecords();loadMatchSessions()}
 api('me').then(d=>enter(d.user)).catch(()=>{});
 
 // ===== 解析规则：移植原 label-scanner LabelParser / TrayCodeParser =====
@@ -387,26 +462,41 @@ const consensus={
         $('f_material').value='';crossWarn=false;
         $('crossMsg').textContent='⚠️ 物料 '+c.value+' 是 69 碎片/冒名码，已清空待确认，请对准真料号';
       }}),
+  match:new Consensus(c=>confirmMatchField(c),l=>showHits($('matchHits'),l),
+    c=>{ // 同 vc69/vc70：假料/OCR残缺SN 已填则清空降待确认，不计入
+      if(c.field==='sn'&&$('m_sn').value.trim()===c.value){
+        $('m_sn').value='';
+        $('matchHits').innerHTML='<span class="warn">⚠️ 序列号 '+esc(c.value)+' 是 OCR 残缺读数，已清空，以条码 SN 为准</span>';
+      }
+      if(c.field==='material'&&$('m_material').value.trim()===c.value){
+        $('m_material').value='';
+        $('mCrossMsg').textContent='⚠️ 物料 '+c.value+' 是 69 碎片/冒名码，已清空待确认，请对准真料号';
+      }}),
 };
 function beep(){if(navigator.vibrate)navigator.vibrate(80)}
+const SCANUI={
+  tray:{video:'videoTray',btn:'scanTrayBtn',hits:'trayHits',start:'开始扫托盘'},
+  label:{video:'videoLabel',btn:'scanLabelBtn',hits:'labelHits',start:'开始扫标签'},
+  match:{video:'videoMatch',btn:'scanMatchBtn',hits:'matchHits',start:'开始扫下一台'},
+};
 async function toggleScan(page){scanning===page?stopScan():startScan(page)}
 async function startScan(page){
   stopScan();
-  const video=$(page==='tray'?'videoTray':'videoLabel');
+  const ui=SCANUI[page],video=$(ui.video);
   try{
     stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',
       width:{ideal:1920},height:{ideal:1080}},audio:false});
     video.srcObject=stream;await video.play();
     scanning=page;consensus[page].reset();
-    $(page==='tray'?'scanTrayBtn':'scanLabelBtn').textContent='停止扫描';
+    $(ui.btn).textContent='停止扫描';
     barcodeLoop(page,video);ocrLoop(page,video);variantLoop(page,video);
-  }catch(e){$(page==='tray'?'trayHits':'labelHits').textContent='摄像头打开失败：'+e.message}
+  }catch(e){$(ui.hits).textContent='摄像头打开失败：'+e.message}
 }
 function stopScan(){
   const page=scanning;scanning=null;
   if(zxingReader){try{zxingReader.reset()}catch(e){}zxingReader=null}
   if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;
-  if(page)$(page==='tray'?'scanTrayBtn':'scanLabelBtn').textContent=page==='tray'?'开始扫托盘':'开始扫标签';
+  if(page)$(SCANUI[page].btn).textContent=SCANUI[page].start;
 }
 async function barcodeLoop(page,video){
   if(window.BarcodeDetector){
@@ -474,18 +564,20 @@ async function variantLoop(page,video){
 }
 function feed(page,barcodes,ocrText){
   if(page==='tray')consensus.tray.feed(trayCandidates(barcodes,ocrText).map(v=>({field:'tray',value:v})));
-  else consensus.label.feed(labelCandidates(barcodes,ocrText));
+  else consensus[page].feed(labelCandidates(barcodes,ocrText)); // label/match 共用标签候选+共识（含 vc70）
 }
 
 // ===== 页面流转：先托盘，后标签 =====
+let labelStage='tray';
 function goLabel(){
   const tray=$('f_tray').value.trim().toUpperCase();
   if(!tray){$('trayMsg').textContent='先扫或输入托盘号';return}
   $('f_tray').value=tray;$('curTray').textContent=tray;$('trayMsg').textContent='';
+  labelStage='label';
   stopScan();$('pageTray').classList.add('hide');$('pageLabel').classList.remove('hide');
   startScan('label');
 }
-function goTray(){stopScan();$('pageLabel').classList.add('hide');$('pageTray').classList.remove('hide')}
+function goTray(){labelStage='tray';stopScan();$('pageLabel').classList.add('hide');$('pageTray').classList.remove('hide')}
 
 // ===== 标签字段确认 + 69 互查（原 vc54-57 规则） =====
 let crossWarn=false;
@@ -556,7 +648,7 @@ function parseDocText(text){
   const doc={docType:'',dept:'',applicant:'',remark:'',rows:[]};
   // OCR 常把中文逐字空格隔开（申 请 人 ： 陈 仕 茂），先合拢再认表头
   let cjk=flat;for(let i=0;i<6;i++)cjk=cjk.replace(/([\u4e00-\u9fa5])\s+(?=[\u4e00-\u9fa5])/g,'$1');
-  let m=cjk.match(/([\u4e00-\u9fa5]{0,6}入库申请单)/);if(m)doc.docType=m[1];
+  let m=cjk.match(/([\u4e00-\u9fa5]{0,10}(?:入库申请单|退料申请单|退货申请单|退料单|退货单|申请单))/);if(m)doc.docType=m[1];
   m=cjk.match(/申请人\s*[:：]\s*([\u4e00-\u9fa5]{2,4}?)(?=审核|仓管员|财务|账务|\s|$)/)
     ||cjk.match(/申请人\s*[:：]?\s*([\u4e00-\u9fa5]{2,3})(?!审核)/);
   if(m&&!/^(审核|部门|负责)/.test(m[1]))doc.applicant=m[1];
@@ -657,26 +749,36 @@ function mergeDoc(docs){
 
 // ===== 单据页：拍照 -> OCR（自动试方向）-> 预览确认 -> 批量入库 =====
 let docBitmap=null,docAngle=0,docBusy=false;
+// 单据 OCR 管线两个入口共用：doc=单据识别入库，match=对单匹配导入
+const DOCUI={
+  doc:{img:'docImg',msg:'docMsg',raw:'docRaw',preview:'docPreview',rows:'docRows',rowClass:'docrow',
+    docType:'d_docType',dept:'d_dept',applicant:'d_applicant',remark:'d_remark',defType:'免费入库申请单'},
+  match:{img:'mImg',msg:'mMsg',raw:'mRaw',preview:'mPreview',rows:'mRows',rowClass:'mrow',
+    docType:'m_docType',dept:'m_dept',applicant:'m_applicant',remark:'m_remark',defType:''},
+};
 function setMode(mode){
   stopScan();
   $('modeLabel').classList.toggle('on',mode==='label');
   $('modeDoc').classList.toggle('on',mode==='doc');
+  $('modeMatch').classList.toggle('on',mode==='match');
   $('pageDoc').classList.toggle('hide',mode!=='doc');
-  $('pageTray').classList.toggle('hide',mode!=='label'||!$('pageLabel').classList.contains('hide'));
-  if(mode==='label'&&$('pageLabel').classList.contains('hide'))$('pageTray').classList.remove('hide');
-  if(mode==='label'&&!$('pageLabel').classList.contains('hide'))$('pageTray').classList.add('hide');
+  $('pageMatch').classList.toggle('hide',mode!=='match');
+  $('pageTray').classList.toggle('hide',mode!=='label'||labelStage!=='tray');
+  $('pageLabel').classList.toggle('hide',mode!=='label'||labelStage!=='label');
+  if(mode==='match')loadMatchSessions();
 }
-async function docPicked(input){
+async function docPicked(input,target='doc'){
   const f=input.files&&input.files[0];if(!f)return;
   stopScan();
   try{docBitmap=await createImageBitmap(f,{imageOrientation:'from-image'})}
   catch(e){try{docBitmap=await createImageBitmap(f)}catch(e2){
     docBitmap=await new Promise((res,rej)=>{const img=new Image();
       img.onload=()=>res(img);img.onerror=rej;img.src=URL.createObjectURL(f)})}}
-  $('docImg').src=URL.createObjectURL(f);$('docImg').style.display='block';
-  docAngle=0;docOcr([0,-90,90,180]);
+  const ui=DOCUI[target];
+  $(ui.img).src=URL.createObjectURL(f);$(ui.img).style.display='block';
+  docAngle=0;docOcr([0,-90,90,180],target);
 }
-function docRotate(d){if(!docBitmap||docBusy)return;docAngle=((docAngle+d)%360+360)%360;docOcr([docAngle])}
+function docRotate(d,target='doc'){if(!docBitmap||docBusy)return;docAngle=((docAngle+d)%360+360)%360;docOcr([docAngle],target)}
 function docCanvas(angle,cap=2600,mode='plain'){
   const w=docBitmap.width,h=docBitmap.height,swap=angle===90||angle===-90||angle===270;
   const scale=Math.min(1,cap/Math.max(w,h)),pad=0; // 实测：白边/放大/二值化都会让表格 OCR 崩，只缩小不放大
@@ -700,16 +802,17 @@ async function getOcrWorker(){
     {workerPath:'/vendor/worker.min.js',corePath:'/vendor',langPath:'/vendor/tessdata'});
   return ocrWorker;
 }
-async function docOcr(angles){
+async function docOcr(angles,target='doc'){
   if(!docBitmap||docBusy)return;docBusy=true;
-  $('docPreview').classList.add('hide');
+  const ui=DOCUI[target];
+  $(ui.preview).classList.add('hide');
   try{
     const worker=await getOcrWorker();
     await worker.setParameters({tessedit_pageseg_mode:'3'}); // 表格单据实测 PSM3 全行、PSM6 只剩1行
     const kw=t=>['物料','数量','入库','申请人','备注','退仓'].filter(k=>t.replace(/\s/g,'').includes(k)).length;
     const results=[];
     const run=async(angle,cap,mode,label)=>{
-      $('docMsg').textContent='OCR 识别中…（'+label+'）';
+      $(ui.msg).textContent='OCR 识别中…（'+label+'）';
       const r=await worker.recognize(docCanvas(angle,cap,mode));
       const doc=parseDocText(r.data.text);
       const score=docScore(doc)+(r.data.confidence||0)/10+kw(r.data.text)*2;
@@ -724,27 +827,39 @@ async function docOcr(angles){
     await run(bestAngle,2600,'gray','灰度重认');
     await run(bestAngle,1600,'plain','缩小重认');
     results.sort((a,b)=>b.score-a.score);
-    const merged=mergeDoc(results.map(r=>r.doc));
-    docAngle=bestAngle;$('docRaw').value=results[0].text;
+    let merged=mergeDoc(results.map(r=>r.doc));
+    // 对单：同一物料多行（退料单常见）mergeDoc 按物料并集会并掉行；
+    // 最佳单次结果行数更多时以它为准，缺字段从合并结果按物料补
+    if(target==='match'&&results[0].doc.rows.length>merged.rows.length){
+      const byMat=new Map(merged.rows.map(r=>[r.material,r]));
+      merged={...merged,rows:results[0].doc.rows.map(r=>{
+        const m=byMat.get(r.material)||{};const c={...r};
+        for(const f of['description','qty','unit','factory','location','date'])if(!c[f]&&m[f])c[f]=m[f];
+        return c})};
+    }
+    docAngle=bestAngle;$(ui.raw).value=results[0].text;
     // 预览图自动转正到最佳方向
-    try{$('docImg').src=docCanvas(bestAngle,1200,'plain').toDataURL('image/jpeg',.85)}catch(e){}
-    docShow(merged);
-    $('docMsg').innerHTML=merged.rows.length
-      ?'<span class="ok">识别出 '+merged.rows.length+' 行，请核对预览后确认入库</span>'
-      :'<span class="warn">没识别出物料行，试试旋转重认，或展开 OCR 原文改完重新解析</span>';
-  }catch(e){$('docMsg').innerHTML='<span class="warn">OCR 失败：'+esc(e.message)+'</span>'}
+    try{$(ui.img).src=docCanvas(bestAngle,1200,'plain').toDataURL('image/jpeg',.85)}catch(e){}
+    docShow(merged,target);
+    $(ui.msg).innerHTML=merged.rows.length
+      ?'<span class="ok">识别出 '+merged.rows.length+' 行，请核对预览后'+(target==='match'?'生成对单表':'确认入库')+'</span>'
+      :'<span class="warn">没识别出物料行，试试旋转重认，或展开 OCR 原文改完重新解析'+(target==='match'?'，或粘贴文本/逐行手填':'')+'</span>';
+  }catch(e){$(ui.msg).innerHTML='<span class="warn">OCR 失败：'+esc(e.message)+'</span>'}
   docBusy=false;
 }
-function docReparse(){docShow(parseDocText($('docRaw').value))}
-function docShow(doc){
-  $('d_docType').value=doc.docType||'免费入库申请单';
-  $('d_dept').value=doc.dept||'';$('d_applicant').value=doc.applicant||'';
-  $('d_remark').value=doc.remark||'';
-  $('docRows').innerHTML='';(doc.rows.length?doc.rows:[{}]).forEach(r=>docAddRow(r));
-  $('docPreview').classList.remove('hide');
+function docReparse(target='doc'){docShow(parseDocText($(DOCUI[target].raw).value),target)}
+function docShow(doc,target='doc'){
+  const ui=DOCUI[target];
+  $(ui.docType).value=doc.docType||ui.defType;
+  $(ui.dept).value=doc.dept||'';$(ui.applicant).value=doc.applicant||'';
+  $(ui.remark).value=doc.remark||'';
+  $(ui.rows).innerHTML='';(doc.rows.length?doc.rows:[{}]).forEach(r=>docAddRow(r,target));
+  $(ui.preview).classList.remove('hide');
+  if(target==='match')matchPreviewTotals();
 }
-function docAddRow(r={}){
-  const d=document.createElement('div');d.className='docrow';
+function docAddRow(r={},target='doc'){
+  const ui=DOCUI[target];
+  const d=document.createElement('div');d.className=ui.rowClass;
   const date=r.date&&r.date.length===8?r.date.slice(0,4)+'-'+r.date.slice(4,6)+'-'+r.date.slice(6,8):(r.date||'');
   d.innerHTML='<div class="row"><div><label>物料编码</label><input class="r_material" value="'+esc(r.material||'')+'"></div>'+
     '<div><label>数量</label><input class="r_qty" type="number" min="1" value="'+esc(r.qty||'')+'"></div>'+
@@ -753,8 +868,9 @@ function docAddRow(r={}){
     '<div class="row"><div><label>工厂</label><input class="r_factory" value="'+esc(r.factory||'')+'"></div>'+
     '<div><label>仓位</label><input class="r_location" value="'+esc(r.location||'')+'"></div>'+
     '<div><label>交货日期</label><input class="r_date" type="date" value="'+esc(date)+'"></div>'+
-    '<button class="red" style="width:auto" onclick="this.closest(\'.docrow\').remove()">删行</button></div>';
-  $('docRows').appendChild(d);
+    '<button class="red" style="width:auto" onclick="this.closest(\'.docrow,.mrow\').remove();matchPreviewTotals()">删行</button></div>';
+  $(ui.rows).appendChild(d);
+  if(target==='match')matchPreviewTotals();
 }
 async function docSave(){
   const rows=[...document.querySelectorAll('.docrow')].map(d=>({
@@ -774,6 +890,261 @@ async function docSave(){
     $('docSaveMsg').innerHTML='<span class="ok">已入库 '+d.count+' 行</span>';
     $('docPreview').classList.add('hide');loadRecords();
   }catch(e){$('docSaveMsg').innerHTML='<span class="warn">'+esc(e.message)+'</span>'}
+}
+
+// ===== 对单匹配纯逻辑（与 App 版同规则：物料+SN 齐全才计入）=====
+// MATCH-BEGIN
+function matchNormMaterial(v){v=String(v||'').trim().replace(/\s+/g,'');
+  return /^\d{10}$/.test(v)?v+'01':v}
+function matchNormSn(v){return String(v||'').trim().replace(/\s+/g,'').toUpperCase()}
+function matchRowReceived(s,i){return (s.entries||[]).filter(e=>e.rowIndex===i).length}
+function matchTotals(s){
+  const rows=s.rows||[],entries=s.entries||[];
+  const need=rows.reduce((a,r)=>a+(+r.qty||0),0);
+  return{rowCount:rows.length,need,got:entries.length,left:Math.max(0,need-entries.length)};
+}
+function matchRemaining(s){
+  return (s.rows||[]).map((r,i)=>({rowIndex:i,material:r.material,description:r.description||'',
+    need:+r.qty||0,got:matchRowReceived(s,i),left:Math.max(0,(+r.qty||0)-matchRowReceived(s,i))}))
+    .filter(x=>x.left>0);
+}
+function matchIsComplete(s){
+  return (s.rows||[]).length>0&&(s.rows||[]).every((r,i)=>matchRowReceived(s,i)>=(+r.qty||0));
+}
+// 计入一台：齐全/单内未满才计；重复SN、单外物料、行已满、缺字段一律不计并说明
+function matchAdd(s,material,sn,extra={}){
+  const mat=matchNormMaterial(material),serial=matchNormSn(sn);
+  if(s.status==='completed')return{ok:false,code:'completed',message:'这张单已确认完成，只读，不能再扫'};
+  if(!mat||!serial)return{ok:false,code:'missing',
+    message:'物料号和序列号必须齐全才计入，还缺'+(!mat&&!serial?'物料号和序列号':!mat?'物料号':'序列号')};
+  if((s.entries||[]).some(e=>matchNormSn(e.sn)===serial))
+    return{ok:false,code:'duplicate',message:'序列号 '+serial+' 已扫过，重复不计'};
+  const idxs=(s.rows||[]).map((r,i)=>matchNormMaterial(r.material)===mat?i:-1).filter(i=>i>=0);
+  if(!idxs.length)return{ok:false,code:'outside',message:'⚠️ 物料 '+mat+' 不在这张单上，不计入'};
+  const rowIndex=idxs.find(i=>matchRowReceived(s,i)<(+s.rows[i].qty||0));
+  if(rowIndex===undefined)return{ok:false,code:'over',
+    message:'⚠️ 物料 '+mat+' 单上数量已满（应收 '+idxs.reduce((a,i)=>a+(+s.rows[i].qty||0),0)+'），超量不计'};
+  const entry={rowIndex,material:mat,sn:serial,date:extra.date||'',model:extra.model||'',
+    ean69:extra.ean69||'',at:extra.at||Date.now()};
+  s.entries=s.entries||[];s.entries.push(entry);
+  const left=(+s.rows[rowIndex].qty||0)-matchRowReceived(s,rowIndex);
+  return{ok:true,code:'ok',entry,rowIndex,left,
+    message:'已计入第 '+(rowIndex+1)+' 行 '+mat+' / '+serial+(left>0?'，该行还差 '+left+' 台':'，该行已齐')};
+}
+function matchRemove(s,sn){
+  if(s.status==='completed')return{ok:false,code:'completed',message:'已确认完成，只读，不能撤销'};
+  const serial=matchNormSn(sn),i=(s.entries||[]).findIndex(e=>matchNormSn(e.sn)===serial);
+  if(i<0)return{ok:false,code:'notfound',message:'序列号 '+serial+' 不在已扫清单里'};
+  const[entry]=s.entries.splice(i,1);
+  return{ok:true,code:'ok',entry,message:'已撤销 '+entry.material+' / '+entry.sn};
+}
+// MATCH-END
+
+// ===== 对单匹配页面 =====
+let matchSessions=[],curMatch=null,matchSaving=false;
+async function loadMatchSessions(){
+  if(!me)return;
+  try{const d=await api('match/sessions');matchSessions=d.sessions||[];renderMatchList()}
+  catch(e){$('matchList').innerHTML='<span class="warn">'+esc(e.message)+'</span>'}
+}
+function renderMatchList(){
+  if(!matchSessions.length){$('matchList').innerHTML='<small>还没有对单，点「新建对单」导入一张单。</small>';return}
+  $('matchList').innerHTML=matchSessions.map(s=>{
+    const t=matchTotals(s),done=s.status==='completed';
+    return '<div class="docrow"><b>'+esc(s.title||'未命名对单')+'</b> '+
+      (done?'<span class="ok">已确认签名</span>':'<span class="warn">对单中</span>')+
+      '<br><small>'+t.rowCount+' 行 · 应收 '+t.need+' 台 · 已扫 '+t.got+' 台'+
+      (done?' · 确认于 '+new Date(s.confirmedAt).toLocaleString():' · 还差 '+t.left+' 台')+
+      ' · 建于 '+new Date(s.createdAt).toLocaleString()+'</small>'+
+      '<div class="row"><button onclick="matchOpen(\''+s.id+'\')">'+(done?'查看':'继续对单')+'</button>'+
+      (done?'':'<button class="red" onclick="matchDelete(\''+s.id+'\')">删除未完成</button>')+'</div></div>';
+  }).join('');
+}
+function matchNew(){
+  stopScan();curMatch=null;
+  $('matchSession').classList.add('hide');
+  $('matchImport').classList.remove('hide');
+  $('mPreview').classList.add('hide');
+  $('m_title').value='';$('mPaste').value='';$('mMsg').textContent='';$('mCreateMsg').textContent='';
+}
+function matchPasteParse(){
+  const text=$('mPaste').value.trim();
+  if(!text){$('mMsg').innerHTML='<span class="warn">先粘贴单据文本</span>';return}
+  let doc=parseDocText(text);
+  if(!doc.rows.length||doc.rows.some(r=>!r.qty)){
+    // 行式兜底：每行 物料编码 … 数量（数量取行内最后一个独立小数字）
+    const lines=text.split(/\r?\n/),filled=new Map();
+    for(const line of lines){
+      const mm=line.match(/(?<![0-9A-Za-z])(\d{12}|\d{10})(?![0-9A-Za-z])/);
+      if(!mm)continue;
+      const mat=normMaterial(mm[1]);
+      const nums=[...line.replace(mm[0],' ').matchAll(/(?<![\d.])(\d{1,5})(?![\d.])/g)]
+        .map(x=>+x[1]).filter(n=>n>0&&n<10000&&!(n>=2020&&n<=2029));
+      const qty=nums.length?nums[nums.length-1]:'';
+      const desc=docClean(line.replace(mm[0],' ').replace(/(?<![\d.])\d{1,5}\s*(PCS|PC|个|件|台|套)?(?![\dA-Za-z])/gi,' '));
+      if(!filled.has(mat))filled.set(mat,{material:mat,qty,unit:'PCS',description:desc,factory:'',location:'',date:''});
+      else if(qty&&!filled.get(mat).qty)filled.get(mat).qty=qty;
+    }
+    if(!doc.rows.length&&filled.size)doc={...doc,rows:[...filled.values()]};
+    else doc.rows.forEach(r=>{if(!r.qty&&filled.get(r.material)?.qty)r.qty=filled.get(r.material).qty});
+  }
+  if(!doc.rows.length){$('mMsg').innerHTML='<span class="warn">粘贴文本里没认出物料行，改用逐行手填</span>';return}
+  docShow(doc,'match');
+  $('mMsg').innerHTML='<span class="ok">解析出 '+doc.rows.length+' 行，请核对预览后生成对单表</span>';
+}
+function matchManual(){docShow({rows:[{}]},'match')}
+function matchPreviewRows(){
+  return [...document.querySelectorAll('#mRows .mrow')].map(d=>({
+    material:matchNormMaterial(d.querySelector('.r_material').value),
+    qty:parseInt(d.querySelector('.r_qty').value,10)||0,
+    unit:d.querySelector('.r_unit').value.trim()||'PCS',
+    description:d.querySelector('.r_description').value.trim(),
+    factory:d.querySelector('.r_factory').value.trim(),
+    location:d.querySelector('.r_location').value.trim(),
+    date:d.querySelector('.r_date').value,
+  })).filter(r=>r.material||r.qty);
+}
+function matchPreviewTotals(){
+  const el=$('mTotals');if(!el)return;
+  const rows=matchPreviewRows();
+  el.textContent='共 '+rows.length+' 行 · 应收 '+rows.reduce((a,r)=>a+(r.qty||0),0)+' 台';
+}
+async function matchCreate(){
+  const rows=matchPreviewRows();
+  const bad=rows.findIndex(r=>!/^(\d{12}|\d{9}01)$/.test(r.material)||!(r.qty>=1));
+  if(!rows.length||bad>=0){
+    $('mCreateMsg').innerHTML='<span class="warn">'+(!rows.length?'没有物料行':
+      '第 '+(bad+1)+' 行物料编码须为 10/12 位且数量至少 1，请改好再生成')+'</span>';return}
+  try{
+    const d=await api('match/sessions',{method:'POST',body:JSON.stringify({
+      title:$('m_title').value.trim()||$('m_docType').value.trim()||'未命名对单',
+      doc:{docType:$('m_docType').value.trim(),dept:$('m_dept').value.trim(),
+        applicant:$('m_applicant').value.trim(),remark:$('m_remark').value.trim()},
+      rows})});
+    $('matchImport').classList.add('hide');$('mPreview').classList.add('hide');
+    await loadMatchSessions();matchOpenSession(d.session);
+  }catch(e){$('mCreateMsg').innerHTML='<span class="warn">'+esc(e.message)+'</span>'}
+}
+async function matchOpen(id){
+  try{const d=await api('match/sessions/'+id);matchOpenSession(d.session)}
+  catch(e){alert(e.message);loadMatchSessions()}
+}
+function matchOpenSession(s){
+  stopScan();curMatch=s;
+  $('matchImport').classList.add('hide');$('mPreview').classList.add('hide');
+  $('matchSession').classList.remove('hide');
+  matchClearInputs();$('msMsg').textContent='';$('msConfirmMsg').textContent='';
+  renderMatchSession();
+  $('matchSession').scrollIntoView({behavior:'smooth'});
+}
+function matchBack(){stopScan();curMatch=null;$('matchSession').classList.add('hide');loadMatchSessions()}
+async function matchDelete(id){
+  if(!confirm('删除这张未完成的对单？已扫记录一并删，不入库。'))return;
+  try{await api('match/sessions/'+id,{method:'DELETE'});
+    if(curMatch&&curMatch.id===id){curMatch=null;$('matchSession').classList.add('hide')}
+    loadMatchSessions()}
+  catch(e){alert(e.message)}
+}
+function renderMatchSession(){
+  const s=curMatch;if(!s)return;
+  const t=matchTotals(s),done=s.status==='completed',complete=matchIsComplete(s);
+  $('msTitle').textContent=s.title||'未命名对单';
+  $('msMeta').innerHTML='<small>'+esc([s.doc?.docType,s.doc?.dept,s.doc?.applicant&&('申请人 '+s.doc.applicant)]
+    .filter(Boolean).join(' · '))+(done?' · 已确认签名 '+new Date(s.confirmedAt).toLocaleString()+'，只读':'')+'</small>';
+  $('msBar').style.width=(t.need?Math.round(t.got*100/t.need):0)+'%';
+  $('msProgress').innerHTML='总进度 '+t.got+' / '+t.need+' 台'+
+    (complete?' <span class="ok">全部齐了</span>':' <span class="warn">还差 '+t.left+' 台</span>');
+  $('msTable').innerHTML='<table><tr><th>#</th><th>物料</th><th>描述</th><th>仓位</th><th>应收</th><th>已收</th><th>差额</th><th>状态</th></tr>'+
+    s.rows.map((r,i)=>{const got=matchRowReceived(s,i),left=Math.max(0,r.qty-got);
+      return '<tr class="'+(left===0?'done':got>0?'part':'')+'"><td>'+(i+1)+'</td><td>'+esc(r.material)+
+      '</td><td>'+esc(r.description)+'</td><td>'+esc(r.location)+'</td><td>'+r.qty+'</td><td>'+got+
+      '</td><td>'+left+'</td><td>'+(left===0?'✓ 齐':got>0?'差 '+left:'未扫')+'</td></tr>'}).join('')+'</table>';
+  $('msScan').classList.toggle('hide',done);
+  $('msEntries').innerHTML=s.entries.length?'<table><tr><th>物料</th><th>序列号</th><th>行</th><th>时间</th><th></th></tr>'+
+    [...s.entries].reverse().map((e,ri)=>'<tr><td>'+esc(e.material)+'</td><td>'+esc(e.sn)+'</td><td>'+(e.rowIndex+1)+
+      '</td><td>'+new Date(e.at).toLocaleTimeString()+'</td><td>'+
+      (done?'':'<button class="red" style="width:auto" onclick="matchUndoIdx('+(s.entries.length-1-ri)+')">撤销</button>')+
+      '</td></tr>').join('')+'</table>':'<small>还没扫</small>';
+  const btn=$('msConfirm');
+  btn.disabled=done||!complete||matchSaving;
+  btn.textContent=done?'已确认签名放行（'+(s.recordCount||t.got)+' 台已入库）'
+    :complete?'确认签名放行（'+t.got+' 台入库）':'还差 '+t.left+' 台，齐了才能确认签名';
+}
+function matchClearInputs(){
+  for(const f of['material','sn','model','ean69'])$('m_'+f).value='';
+  $('m_date').value='';$('mCrossMsg').textContent='';
+  if(consensus.match)consensus.match.reset();
+}
+function confirmMatchField(c){
+  beep();
+  if(c.field==='date')$('m_date').value=c.value.slice(0,4)+'-'+c.value.slice(4,6)+'-'+c.value.slice(6,8);
+  else if($('m_'+c.field))$('m_'+c.field).value=c.value;
+  const mat=$('m_material').value.trim(),sn=$('m_sn').value.trim();
+  $('matchHits').innerHTML='<span class="ok">'+(FIELD_NAMES[c.field]||c.field)+'已确认：'+esc(c.value)+'</span>'+
+    (mat&&sn?'':'<br><small>还缺'+(!mat?'物料号':'序列号')+'，齐全才计入</small>');
+  if(c.field==='ean69'||c.field==='material')matchCrossCheck();
+  if(mat&&sn)matchTryAdd();
+}
+async function matchCrossCheck(){
+  const ean=$('m_ean69').value.trim(),mat=matchNormMaterial($('m_material').value);
+  $('mCrossMsg').textContent='';
+  if(!ean&&!mat)return;
+  try{
+    const d=await api('lookup?ean='+encodeURIComponent(ean)+'&material='+encodeURIComponent(mat));
+    if(d.material&&mat&&d.material!==mat){
+      $('mCrossMsg').textContent='⚠️ 69码对应物料 '+d.material+' 与识别物料 '+mat+' 不一致，请核对（不自动覆盖）';return}
+    if(d.material&&!mat){$('m_material').value=d.material;
+      if($('m_sn').value.trim())matchTryAdd()}
+    if(d.ean69&&!ean)$('m_ean69').value=d.ean69;
+    if(d.model&&!$('m_model').value)$('m_model').value=d.model;
+  }catch(e){}
+}
+function matchManualAdd(){matchTryAdd()}
+async function matchTryAdd(){
+  if(!curMatch||matchSaving)return;
+  const r=matchAdd(curMatch,$('m_material').value,$('m_sn').value,
+    {date:$('m_date').value,model:$('m_model').value.trim(),ean69:$('m_ean69').value.trim()});
+  if(!r.ok){$('msMsg').innerHTML='<span class="warn">'+esc(r.message)+'</span>';beep();return}
+  beep();matchClearInputs();renderMatchSession();
+  const rem=matchRemaining(curMatch);
+  $('msMsg').innerHTML='<span class="ok">'+esc(r.message)+'</span>'+
+    (rem.length?'<br><small>还差：'+rem.map(x=>'第'+(x.rowIndex+1)+'行 '+esc(x.material)+' 差'+x.left).join('；')+'</small>'
+      :'<br><span class="ok">全部齐了，可以确认签名放行</span>');
+  await matchPersist();
+  // 保存期间下一台已扫齐时接着计入，不用再点
+  if($('m_material').value.trim()&&$('m_sn').value.trim())matchTryAdd();
+}
+async function matchUndoIdx(i){
+  if(!curMatch||matchSaving||!curMatch.entries[i])return;
+  const r=matchRemove(curMatch,curMatch.entries[i].sn);
+  $('msMsg').innerHTML='<span class="'+(r.ok?'ok':'warn')+'">'+esc(r.message)+'</span>';
+  if(r.ok){renderMatchSession();await matchPersist()}
+}
+async function matchPersist(){
+  if(!curMatch)return;
+  matchSaving=true;renderMatchSession();
+  try{
+    const d=await api('match/sessions/'+curMatch.id,{method:'PUT',body:JSON.stringify(
+      {entries:curMatch.entries,baseUpdatedAt:curMatch.updatedAt})});
+    curMatch=d.session;
+  }catch(e){
+    $('msMsg').innerHTML='<span class="warn">保存失败：'+esc(e.message)+'，已重新拉取会话</span>';
+    try{curMatch=(await api('match/sessions/'+curMatch.id)).session}catch(e2){}
+  }
+  matchSaving=false;renderMatchSession();loadMatchSessions();
+}
+async function matchConfirm(){
+  if(!curMatch||matchSaving||!matchIsComplete(curMatch))return;
+  const t=matchTotals(curMatch);
+  if(!confirm('确认签名放行？共 '+t.got+' 台将按序列号逐台入库，确认后只读。'))return;
+  matchSaving=true;renderMatchSession();
+  try{
+    const d=await api('match/sessions/'+curMatch.id+'/confirm',{method:'POST',body:'{}'});
+    curMatch=d.session;stopScan();loadRecords();
+    $('msConfirmMsg').innerHTML='<span class="ok">已确认签名，'+d.count+' 台已入库'+
+      (d.already?'（此前已确认，未重复入库）':'')+'</span>';
+  }catch(e){$('msConfirmMsg').innerHTML='<span class="warn">'+esc(e.message)+'</span>'}
+  matchSaving=false;renderMatchSession();loadMatchSessions();
 }
 
 function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
